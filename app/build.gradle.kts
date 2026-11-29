@@ -21,6 +21,21 @@ android {
         }
     }
 
+    signingConfigs {
+        create("release") {
+            val ksPath = System.getenv("BROMIDE_KEYSTORE_PATH")
+            val ksPass = System.getenv("BROMIDE_KEYSTORE_PASS")
+            val kAlias = System.getenv("BROMIDE_KEY_ALIAS")
+            val kPass = System.getenv("BROMIDE_KEY_PASS")
+            if (!ksPath.isNullOrBlank() && file(ksPath).exists()) {
+                storeFile = file(ksPath)
+                storePassword = ksPass
+                keyAlias = kAlias
+                keyPassword = kPass
+            }
+        }
+    }
+
     buildTypes {
         debug {
             applicationIdSuffix = ".debug"
@@ -29,6 +44,8 @@ android {
         release {
             isMinifyEnabled = true
             isShrinkResources = true
+            val relSigning = signingConfigs.getByName("release")
+            signingConfig = if (relSigning.storeFile != null) relSigning else signingConfigs.getByName("debug")
             proguardFiles(
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro"
