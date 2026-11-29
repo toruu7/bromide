@@ -3,8 +3,10 @@ package com.toruu7.openfilm.ui
 import android.app.Application
 import android.content.ContentUris
 import android.content.ContentValues
+import android.content.IntentSender
 import android.graphics.Bitmap
 import android.net.Uri
+import android.os.Build
 import android.os.Environment
 import android.provider.MediaStore
 import android.view.Surface
@@ -129,6 +131,9 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
         viewModelScope.launch(Dispatchers.IO) {
             val photos = queryOpenFilmMediaStore()
             _savedGallery.value = photos
+            if (photos.isNotEmpty() || renderQueue.pendingCount.value == 0) {
+                renderQueue.pruneMissingSavedItems(photos.map { it.uri }.toSet())
+            }
         }
     }
 
@@ -175,11 +180,47 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
         list
     }.getOrElse { emptyList() }
 
+    /**
+     * Deletes one or more photos from MediaStore AND evicts matching in-memory live FilmRollItems
+     * so deleted images never remain as ghost entries. Returns an optional OS IntentSender if
+     * Android Scoped Storage requires user confirmation for non-app-owned files.
+     */
+    suspend fun deleteSavedPhotos(uris: List<Uri>): IntentSender? = withContext(Dispatchers.IO) {
+        if (uris.isEmpty()) return@withContext null
+        val uriSet = uris.toSet()
+        // Always evict matching live session items & proxy files immediately
+        renderQueue.removeItemsByUris(uriSet)
+
+        val needsSystemConsent = mutableListOf<Uri>()
+        for (uri in uris) {
+            val deleted = runCatching {
+                app.contentResolver.delete(uri, null, null)
+            }.getOrDefault(-1)
+            if (deleted <= 0) {
+                // Verify whether the row still exists in MediaStore (e.g. owned by an earlier install UID)
+                val stillExists = runCatching {
+                    app.contentResolver.query(uri, arrayOf(MediaStore.Images.Media._ID), null, null, null)?.use { it.moveToFirst() } ?: false
+                }.getOrDefault(false)
+                if (stillExists) {
+                    needsSystemConsent += uri
+                }
+            }
+        }
+
+        _savedGallery.value = queryOpenFilmMediaStore()
+
+        if (needsSystemConsent.isNotEmpty() && Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            runCatching {
+                MediaStore.createDeleteRequest(app.contentResolver, needsSystemConsent).intentSender
+            }.getOrNull()
+        } else {
+            null
+        }
+    }
+
     fun deleteSavedPhoto(uri: Uri) {
-        viewModelScope.launch(Dispatchers.IO) {
-            runCatching { app.contentResolver.delete(uri, null, null) }
-            val updated = queryOpenFilmMediaStore()
-            _savedGallery.value = updated
+        viewModelScope.launch {
+            deleteSavedPhotos(listOf(uri))
         }
     }
 

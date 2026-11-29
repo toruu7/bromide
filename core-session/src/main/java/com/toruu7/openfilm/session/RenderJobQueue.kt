@@ -132,6 +132,46 @@ class RenderJobQueue(
 
     fun isQueueFull(): Boolean = _pendingCount.value >= MAX_QUEUED_JOBS
 
+    /**
+     * Immediately removes deleted photos from the in-memory live film roll and cleans up
+     * their cached proxy thumbnails so deleted shots never linger as empty ghost tiles.
+     */
+    fun removeItemsByUris(uris: Set<Uri>) {
+        if (uris.isEmpty()) return
+        val current = _filmRoll.value
+        val toRemove = current.filter { it.savedUri != null && it.savedUri in uris }
+        if (toRemove.isEmpty()) return
+        _filmRoll.value = current.filterNot { it.savedUri != null && it.savedUri in uris }
+        ioScope.launch {
+            toRemove.forEach { item ->
+                item.proxyPath?.let { path -> runCatching { File(path).delete() } }
+            }
+        }
+    }
+
+    /**
+     * Reconciles finished live items against MediaStore so photos deleted externally
+     * (e.g. from the system Gallery) never remain as stale blank entries.
+     */
+    fun pruneMissingSavedItems(existingUris: Set<Uri>) {
+        val now = System.currentTimeMillis()
+        val current = _filmRoll.value
+        val stale = current.filter { item ->
+            !item.isDeveloping &&
+                item.savedUri != null &&
+                item.savedUri !in existingUris &&
+                (now - item.timestampMs) > 4_000L
+        }
+        if (stale.isEmpty()) return
+        val staleIds = stale.map { it.jobId }.toSet()
+        _filmRoll.value = current.filterNot { it.jobId in staleIds }
+        ioScope.launch {
+            stale.forEach { item ->
+                item.proxyPath?.let { path -> runCatching { File(path).delete() } }
+            }
+        }
+    }
+
     fun enqueue(job: RenderJob): Boolean {
         if (isQueueFull()) return false
         startIfNeeded()

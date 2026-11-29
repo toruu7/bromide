@@ -132,13 +132,14 @@ fun CameraScreen(
         }
     }
 
-    val latestLive = filmRoll.firstOrNull()
+    val latestLive = filmRoll.firstOrNull { it.error == null }
     val latestSaved = savedGallery.firstOrNull()
     val rollThumb by produceState<Bitmap?>(initialValue = null, latestLive?.savedUri, latestLive?.proxyPath, latestSaved?.uri) {
         val liveUri = latestLive?.savedUri
         val proxyPath = latestLive?.proxyPath
         value = when {
             liveUri != null -> loadDownsampledBitmap(context, liveUri, maxDim = 220)
+                ?: latestSaved?.let { loadDownsampledBitmap(context, it.uri, maxDim = 220) }
             proxyPath != null && File(proxyPath).exists() -> withContext(Dispatchers.IO) {
                 runCatching { BitmapFactory.decodeFile(proxyPath) }.getOrNull()
             }
@@ -859,7 +860,8 @@ fun CameraScreen(
                 FilmRollOverlay(
                     liveItems = filmRoll,
                     savedPhotos = savedGallery,
-                    onDeletePhoto = viewModel::deleteSavedPhoto,
+                    onDeletePhotos = viewModel::deleteSavedPhotos,
+                    onRefreshRoll = viewModel::refreshSavedRoll,
                     onEditPhoto = { uri -> darkroomEditUri = uri },
                     onClose = { showFilmRoll = false }
                 )
