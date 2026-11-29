@@ -33,7 +33,7 @@ data class ValidationIssue(
  */
 object CubeLutParser {
     private const val MAX_LUT_SIZE = 65
-    private const val BINARY_CACHE_MAGIC = 0x3354554C // "LUT3"
+    private const val BINARY_CACHE_MAGIC = 0x3454554C // "LUT4" (bumped after v2 filmic dye-matrix LUT upgrade)
 
     fun parseOrLoadCached(
         cacheDir: File,

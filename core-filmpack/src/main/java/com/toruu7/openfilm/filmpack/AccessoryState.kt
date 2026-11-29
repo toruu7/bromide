@@ -31,16 +31,21 @@ enum class MistMode(
     val shortBadge: String,
     val defaultIntensity: Float,
     val linearThreshold: Float,
+    val softKnee: Float,
     val veilLift: Float,
     val tintR: Float,
     val tintG: Float,
     val tintB: Float
 ) {
-    NONE("Off", "", 0f, 0.90f, 0f, 1f, 1f, 1f),
-    BLACK_MIST_14("Black Mist 1/4", "Mist 1/4", 0.42f, 0.62f, 0.03f, 1.00f, 0.96f, 0.90f),
-    BLACK_MIST_12("Black Mist 1/2", "Mist 1/2", 0.62f, 0.48f, 0.06f, 1.00f, 0.95f, 0.88f),
-    WHITE_MIST("White Mist", "W-Mist", 0.56f, 0.42f, 0.11f, 1.00f, 0.99f, 0.97f),
-    DREAM_GLOW("Dream Glow", "Glow", 0.65f, 0.36f, 0.13f, 1.04f, 0.95f, 0.90f)
+    NONE("Off", "", 0f, 0.96f, 0.14f, 0f, 1f, 1f, 1f),
+    // Tiffen Black Pro-Mist 1/4: zero shadow fog, selective crisp warm highlight halo
+    BLACK_MIST_14("Black Mist 1/4", "Mist 1/4", 0.54f, 0.72f, 0.16f, 0.00f, 1.00f, 0.96f, 0.90f),
+    // Tiffen Black Pro-Mist 1/2: deeper cinematic wide specular bloom with velvety rich blacks preserved
+    BLACK_MIST_12("Black Mist 1/2", "Mist 1/2", 0.72f, 0.54f, 0.18f, 0.00f, 1.00f, 0.94f, 0.87f),
+    // White Pro-Mist: airy dreamy pastel scatter + subtle highlight-adjacent contrast softening
+    WHITE_MIST("White Mist", "W-Mist", 0.64f, 0.48f, 0.20f, 0.06f, 1.00f, 0.99f, 0.97f),
+    // Liit Orton Dream Glow: lush wide chroma-rich highlight aura blended via filmic screen
+    DREAM_GLOW("Dream Glow", "Glow", 0.74f, 0.40f, 0.22f, 0.04f, 1.05f, 0.95f, 0.88f)
 }
 
 /**
@@ -59,9 +64,11 @@ data class AccessoryState(
     val lightLeakEnabled: Boolean = false,
     val jitterEnabled: Boolean = false,       // Subtle still-photo film gate micro-shift + RGB offset
     val timestampEnabled: Boolean = false,
+    // Polaroid / 135 filmstrip border toggle for instant & sprocket cameras (default ON)
+    val borderEnabled: Boolean = true,
     // Liit-grade in-camera optical diffusion, halation & analog dust
     val mistMode: MistMode = MistMode.NONE,
-    val glowIntensity: Float = 0.55f,
+    val glowIntensity: Float = 0.58f,
     val halationBoost: Float = 0.0f,
     val dustScratchesIntensity: Float = 0.0f
 ) {

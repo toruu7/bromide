@@ -762,12 +762,15 @@ HdrPlusResult processRawBurstToLinearRgba16f(
         }
     }
 
-    // Auto-exposure anchor: gently pull dark underexposed RAW bursts toward 0.18 middle grey,
-    // bounded tightly so night scenes remain moody and highlights retain headroom > 1.0.
+    // Auto-exposure anchor: params.exposureScale already compensates intentional HDR+ burst underexposure.
+    // Measure scene geometric mean AFTER exposureScale so we never double-gain into washed-out highlights!
+    const float expScale = clampf(params.exposureScale, 0.25f, 4.0f);
     const float geoMeanLum = std::exp2(static_cast<float>(sumLogLum / std::max(1, logCount)));
-    const float targetGrey = 0.18f;
-    const float autoGain = clampf(targetGrey / std::max(0.035f, geoMeanLum), 0.75f, 2.4f);
-    const float globalScale = autoGain * clampf(params.exposureScale, 0.25f, 4.0f);
+    const float exposedGeoMean = geoMeanLum * expScale;
+    // Target 0.145 linear middle grey (~0.42 sRGB): rich film density with preserved highlight headroom > 1.0.
+    const float targetGrey = 0.145f;
+    const float autoGain = clampf(targetGrey / std::max(0.035f, exposedGeoMean), 0.68f, 1.48f);
+    const float globalScale = expScale * autoGain;
     const float shadowBoost = clampf(params.shadowBoost, 0.0f, 1.0f);
 
     // 7. Pack into Canonical RGBA16F + Sanity Audit
@@ -810,11 +813,11 @@ HdrPlusResult processRawBurstToLinearRgba16f(
                 const float baseLog = (l00 + tx * (l10 - l00)) * (1.0f - ty) + (l01 + tx * (l11 - l01)) * ty;
                 const float baseLum = std::exp2(baseLog) * globalScale;
 
-                // Lift shadows smoothly when local region is below middle grey; keep gain = 1.0 in highlights!
+                // Gentle deep-shadow rescue ONLY below 0.16 linear so blacks stay rich and punchy like film!
                 float localGain = 1.0f;
-                if (shadowBoost > 0.01f && baseLum < 0.25f) {
-                    const float deficit = clampf((0.25f - baseLum) / 0.25f, 0.0f, 1.0f);
-                    localGain = 1.0f + shadowBoost * 1.15f * deficit * deficit;
+                if (shadowBoost > 0.01f && baseLum < 0.16f) {
+                    const float deficit = clampf((0.16f - baseLum) / 0.16f, 0.0f, 1.0f);
+                    localGain = 1.0f + shadowBoost * 0.52f * deficit * deficit;
                 }
 
                 const float scale = globalScale * localGain;

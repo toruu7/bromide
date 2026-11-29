@@ -69,16 +69,15 @@ vec3 srgbToLinear(vec3 s) {
 }
 
 // Converts display-referred OEM YUV into canonical scene-referred linear working space
-// with soft highlight shoulder expansion above 0.78 so L > 1.0 halation & print curve match RAW lenses.
+// with crisp shadow preservation and soft specular shoulder expansion above 0.78.
 vec3 idtFromDisplaySdr(vec3 srgb) {
     vec3 lin = srgbToLinear(srgb);
-    // Gentle mid-contrast relaxation so OEM S-curve + film curve do not double-crush shadows
-    lin = pow(max(lin, vec3(0.0)), vec3(0.92));
-    // Smooth specular headroom expansion [0.76..1.0] -> [0.76..2.8]
-    vec3 excess = max(lin - vec3(0.76), vec3(0.0));
-    vec3 normEx = excess / 0.24;
-    vec3 expanded = lin + excess * (1.2 + 5.8 * pow(normEx, vec3(1.75)));
-    return clamp(expanded * 0.92, 0.0, 6.0);
+    lin = pow(max(lin, vec3(0.0)), vec3(0.97));
+    // Smooth specular headroom expansion [0.78..1.0] -> [0.78..2.45]
+    vec3 excess = max(lin - vec3(0.78), vec3(0.0));
+    vec3 normEx = excess / 0.22;
+    vec3 expanded = lin + excess * (1.15 + 4.8 * pow(normEx, vec3(1.8)));
+    return clamp(expanded * 0.98, 0.0, 6.0);
 }
 
 vec2 mapUprightToSensorUv(vec2 glUv, int rotQuad, int frontMirror, vec4 sensorCrop, vec4 aspectCrop) {
@@ -184,6 +183,7 @@ uniform int uPrismEnabled;
 uniform int uFauxIrEnabled;
 uniform float uVignetteStrength;
 uniform float uVignetteMidpoint;
+uniform float uMicroClarity;
 
 vec3 sanitize(vec3 c) {
     bvec3 bad = bvec3(isnan(c.r) || isinf(c.r), isnan(c.g) || isinf(c.g), isnan(c.b) || isinf(c.b));
@@ -265,6 +265,20 @@ void main() {
         col = vec3(r, g, b) * 0.84 + ghost * 0.22;
     } else {
         col = sampleLinearSafe(uvG);
+        // Halo-free optical micro-clarity restores prime-lens MTF after Bayer demosaic without OEM edge crunch
+        if (uMicroClarity > 0.001) {
+            vec2 stepPx = vec2(1.15) / max(vec2(1.0), uResolution);
+            vec3 avg = 0.25 * (
+                sampleLinearSafe(uvG + vec2( stepPx.x, 0.0)) +
+                sampleLinearSafe(uvG + vec2(-stepPx.x, 0.0)) +
+                sampleLinearSafe(uvG + vec2(0.0,  stepPx.y)) +
+                sampleLinearSafe(uvG + vec2(0.0, -stepPx.y))
+            );
+            vec3 detail = col - avg;
+            // Soft-limit high-contrast edge deltas so no bright/dark digital ringing halos ever appear
+            vec3 softDetail = detail / (vec3(1.0) + abs(detail) * 4.5);
+            col = max(vec3(0.0), col + softDetail * uMicroClarity);
+        }
     }
 
     // Radial variable-radius optical edge blur (HOGA / Disposable lens softness)
@@ -304,7 +318,7 @@ void main() {
 """
 
     /**
-     * Pass 2a: Karis-weighted Bright Highlight Extraction for Linear Halation & Star Glare.
+     * Pass 2a: Peak-aware Karis-weighted Bright Highlight Extraction for Optical Pro-Mist, Dream Glow & Cine Halation.
      */
     val BRIGHT_EXTRACT_FRAG = """#version 320 es
 precision highp float;
@@ -317,16 +331,28 @@ out vec4 fragColor;
 uniform highp sampler2D uLinearTex;
 uniform float uThreshold;
 uniform float uKnee;
+uniform float uChromaBoost;
 
 void main() {
     vec3 c = clamp(texture(uLinearTex, vUv).rgb, 0.0, 8.0);
-    float lum = dot(c, vec3(0.2126, 0.7152, 0.0722));
-    float soft = clamp(lum - uThreshold + uKnee, 0.0, 2.0 * uKnee);
-    soft = (soft * soft) / max(1e-4, 4.0 * uKnee);
-    float contrib = max(soft, lum - uThreshold) / max(1e-4, lum);
-    // Karis weighting prevents single-pixel firefly artifacts across mip pyramid
-    float karis = 1.0 / (1.0 + lum * 0.35);
-    fragColor = vec4(c * contrib * karis, 1.0);
+    // Peak-aware highlight energy so rich red/blue neon lights & golden sunsets bloom as cleanly as white bulbs,
+    // while shadows and skin midtones strictly stay 0.000!
+    float luma = dot(c, vec3(0.2126, 0.7152, 0.0722));
+    float peak = max(c.r, max(c.g, c.b));
+    float lum = mix(luma, peak, 0.42);
+    float knee = max(0.04, uKnee);
+    float soft = clamp(lum - uThreshold + knee, 0.0, 2.0 * knee);
+    soft = (soft * soft) / (4.0 * knee);
+    float excess = max(soft, lum - uThreshold);
+    float contrib = excess / max(1e-4, lum);
+    // Gentle Karis suppression prevents single-pixel fireflies without starving wide specular halos
+    float karis = 1.0 / (1.0 + excess * 0.22);
+    vec3 outC = c * contrib * karis;
+    if (abs(uChromaBoost - 1.0) > 0.01) {
+        float oLum = dot(outC, vec3(0.2126, 0.7152, 0.0722));
+        outC = max(vec3(0.0), mix(vec3(oLum), outC, uChromaBoost));
+    }
+    fragColor = vec4(clamp(outC, 0.0, 8.0), 1.0);
 }
 """
 
@@ -355,7 +381,7 @@ void main() {
 """
 
     /**
-     * Pass 2c: Dual Kawase Upsample (8-tap tent filter accumulating wider glow back up the mip pyramid).
+     * Pass 2c: Energy-Balanced Dual Kawase Upsample (8-tap tent filter weighting wide optical radii over tight blur).
      */
     val KAWASE_UP_FRAG = """#version 320 es
 precision highp float;
@@ -368,7 +394,8 @@ out vec4 fragColor;
 uniform highp sampler2D uSrcTex;
 uniform highp sampler2D uPrevMipTex;
 uniform vec2 uHalfPixel;
-uniform float uBlendWeight;
+uniform float uPrevWeight;
+uniform float uUpWeight;
 
 void main() {
     vec3 sum = vec3(0.0);
@@ -382,7 +409,7 @@ void main() {
     sum += texture(uSrcTex, vUv + vec2(-uHalfPixel.x, -uHalfPixel.y)).rgb * 2.0;
     vec3 up = sum / 12.0;
     vec3 prev = texture(uPrevMipTex, vUv).rgb;
-    fragColor = vec4(clamp(prev + up * uBlendWeight, 0.0, 8.0), 1.0);
+    fragColor = vec4(clamp(prev * uPrevWeight + up * uUpWeight, 0.0, 8.0), 1.0);
 }
 """
 
@@ -446,6 +473,7 @@ uniform int uHasLut;
 uniform float uFilterIntensity;
 
 // Optical Glow / Black & White Pro-Mist + Halation + Star + Flash Gel + Light Leak
+uniform int uGlowMode; // 0=NONE, 1=BLACK_MIST_14, 2=BLACK_MIST_12, 3=WHITE_MIST, 4=DREAM_GLOW
 uniform float uGlowStrength;
 uniform float uGlowVeilLift;
 uniform vec3 uGlowTint;
@@ -671,23 +699,46 @@ void main() {
         lin.b = texture(uLinearTex, clamp(sampleUv + offB, 0.0, 1.0)).b;
     }
 
-    // 1a. Optical Pro-Mist / Dream Glow in linear light (energy-normalized 5-level Kawase bloom that preserves highlight detail)
-    if (uGlowStrength > 0.001) {
-        vec3 bloom = texture(uGlowTex, sampleUv).rgb * 0.26;
-        vec3 mistBloom = bloom * uGlowTint * uGlowStrength * shapeMask;
-        // Soft highlight-preserving glow curve (blooms smoothly around lights without blowing out backlit detail)
-        vec3 damp = 1.0 / (1.0 + lin * 0.65);
-        lin += mistBloom * (0.48 + 0.52 * damp);
-        if (uGlowVeilLift > 0.001) {
-            float veilAmt = clamp(uGlowVeilLift * uGlowStrength * 0.36, 0.0, 0.24) * shapeMask;
-            lin = mix(lin, lin + bloom * 0.18 + vec3(0.018) * uGlowTint, veilAmt);
+    // 1a. Physically Modeled Optical Pro-Mist & Liit Orton Dream Glow (6-level wide-radius Kawase pyramid)
+    if (uGlowStrength > 0.001 && uGlowMode > 0) {
+        vec3 rawBloom = texture(uGlowTex, sampleUv).rgb;
+        float bloomLum = dot(rawBloom, vec3(0.2126, 0.7152, 0.0722));
+        vec3 tintedBloom = rawBloom * uGlowTint * shapeMask;
+
+        if (uGlowMode == 1 || uGlowMode == 2) {
+            // Black Pro-Mist 1/4 & 1/2: Deep blacks stay 100% crisp & un-fogged while bright lights bloom cleanly outward
+            float gain = (uGlowMode == 2) ? 0.88 : 0.72;
+            vec3 softBloom = tintedBloom * (gain * uGlowStrength);
+            // Highlight-preserving compression so light bulbs turn creamy instead of harsh digital clip
+            vec3 damp = 1.0 / (1.0 + lin * 0.55);
+            lin += softBloom * (0.45 + 0.55 * damp);
+        } else if (uGlowMode == 3) {
+            // White Pro-Mist: Wide airy highlight scatter + localized light-adjacent pastel veil (never flat mud on dark blacks)
+            vec3 softBloom = tintedBloom * (0.78 * uGlowStrength);
+            vec3 damp = 1.0 / (1.0 + lin * 0.60);
+            lin += softBloom * (0.48 + 0.52 * damp);
+            float localScatter = clamp(bloomLum * 1.45, 0.0, 1.0);
+            float veilAmt = clamp(uGlowVeilLift * uGlowStrength * (0.28 + 0.72 * localScatter), 0.0, 0.16) * shapeMask;
+            lin = mix(lin, lin + vec3(0.032) * uGlowTint + tintedBloom * 0.22, veilAmt);
+        } else {
+            // Liit Dream Glow (Orton-inspired cinema aura): Chroma-rich wide halo blended via filmic screen wrap
+            vec3 compressedBloom = (tintedBloom * (1.05 * uGlowStrength)) / (vec3(1.0) + tintedBloom * 0.42);
+            // Filmic soft-screen blend in linear light keeps underlying faces/detail crisp while wrapping highlights in silky glow
+            vec3 screenLift = compressedBloom * (1.0 / (1.0 + lin * 0.48));
+            lin += screenLift;
+            // Subtle warm dream wrap strictly proportional to scattered light energy
+            float auraMask = smoothstep(0.01, 0.45, bloomLum) * clamp(uGlowStrength * 0.18, 0.0, 0.20) * shapeMask;
+            lin = mix(lin, lin * 0.94 + compressedBloom * 0.42, auraMask);
         }
     }
 
-    // 1b. Additive Linear-Light Cine Halation (Dual Kawase mip pyramid)
+    // 1b. Two-Tone Physical Linear-Light Cine Halation (warm amber core -> deep scarlet-crimson outer skirt)
     if (uHalationStrength > 0.001) {
         vec3 halo = texture(uHalationTex, sampleUv).rgb;
-        lin += halo * uHalationTint * uHalationStrength * shapeMask;
+        float haloLum = dot(halo, vec3(0.2126, 0.7152, 0.0722));
+        vec3 outerScarlet = vec3(uHalationTint.r, uHalationTint.g * 0.46, uHalationTint.b * 0.42);
+        vec3 twoToneTint = mix(outerScarlet, uHalationTint * 1.18, smoothstep(0.03, 0.52, haloLum));
+        lin += halo * twoToneTint * uHalationStrength * 0.92 * shapeMask;
     }
 
     // 2. Additive Linear-Light Star Glare Diffraction Streaks

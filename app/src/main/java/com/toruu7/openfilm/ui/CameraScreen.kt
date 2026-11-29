@@ -161,6 +161,10 @@ fun CameraScreen(
     val normalizedAcc = remember(ui.accessories, ui.selectedCamera) {
         ui.accessories.normalizedFor(ui.selectedCamera)
     }
+    val selectedLookHasBorder = remember(ui.selectedCamera) {
+        com.toruu7.openfilm.filmpack.BuiltInCameraCatalog.lookFor(ui.selectedCamera).borderStyle !=
+            com.toruu7.openfilm.filmpack.BorderStyle.NONE
+    }
     val hasOpticalOrGlow = remember(normalizedAcc) { normalizedAcc.hasOpticalOrGlowFilter() }
     val saveDngActive = ui.saveDngOverride ?: ui.selectedCamera.defaultSaveDng
     val overlayActive = showFilmRoll || darkroomEditUri != null
@@ -214,31 +218,68 @@ fun CameraScreen(
 
                 // Render HUD overlays ONLY when camera is visible (eliminates accessibility/touch bleed into Darkroom!)
                 if (!overlayActive) {
-                    // Top-left subtle camera badge (tap to switch camera)
+                    // Top-left subtle camera badge (tap to switch camera) + instant Frame On/Off pill for Polaroid/135 cameras!
                     Row(
                         modifier = Modifier
                             .align(Alignment.TopStart)
-                            .padding(start = 12.dp, top = 12.dp)
-                            .clip(CircleShape)
-                            .background(Color(0x66000000))
-                            .appleClickable(pressedScale = 0.94f) {
-                                haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                showCameraShelf = true
-                            }
-                            .padding(horizontal = 10.dp, vertical = 5.dp),
-                        verticalAlignment = Alignment.CenterVertically
+                            .padding(start = 12.dp, top = 12.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
                     ) {
-                        Text(
-                            text = ui.selectedCamera.displayName,
-                            style = MaterialTheme.typography.labelMedium,
-                            color = OpenFilmColors.Ivory
-                        )
-                        if (engine.activeTier.isSceneReferredLinear) {
+                        Row(
+                            modifier = Modifier
+                                .clip(CircleShape)
+                                .background(Color(0x66000000))
+                                .appleClickable(pressedScale = 0.94f) {
+                                    haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                    showCameraShelf = true
+                                }
+                                .padding(horizontal = 10.dp, vertical = 5.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
                             Text(
-                                text = " · ${engine.activeTier.displayBadge}",
-                                style = MaterialTheme.typography.labelSmall,
-                                color = OpenFilmColors.MeterAmber
+                                text = ui.selectedCamera.displayName,
+                                style = MaterialTheme.typography.labelMedium,
+                                color = OpenFilmColors.Ivory
                             )
+                            if (engine.activeTier.isSceneReferredLinear) {
+                                Text(
+                                    text = " · ${engine.activeTier.displayBadge}",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = OpenFilmColors.MeterAmber
+                                )
+                            }
+                        }
+
+                        if (selectedLookHasBorder) {
+                            Box(
+                                modifier = Modifier
+                                    .clip(CircleShape)
+                                    .background(
+                                        if (normalizedAcc.borderEnabled) Color(0x88000000)
+                                        else Color(0x66000000)
+                                    )
+                                    .border(
+                                        width = 0.75.dp,
+                                        color = if (normalizedAcc.borderEnabled) OpenFilmColors.MeterAmber.copy(alpha = 0.7f) else OpenFilmColors.SubtleRim,
+                                        shape = CircleShape
+                                    )
+                                    .semantics {
+                                        contentDescription = "Toggle Polaroid Frame"
+                                        role = Role.Button
+                                    }
+                                    .appleClickable(pressedScale = 0.92f) {
+                                        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                        viewModel.toggleBorderEnabled()
+                                    }
+                                    .padding(horizontal = 9.dp, vertical = 5.dp)
+                            ) {
+                                Text(
+                                    text = if (normalizedAcc.borderEnabled) "Frame On" else "Frame Off",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = if (normalizedAcc.borderEnabled) OpenFilmColors.MeterAmber else OpenFilmColors.EngravedSilver
+                                )
+                            }
                         }
                     }
 
@@ -905,6 +946,7 @@ fun CameraScreen(
             onCycleStar = viewModel::cycleStar,
             onToggleLightLeak = viewModel::toggleLightLeak,
             onToggleTimestamp = viewModel::toggleTimestamp,
+            onToggleBorder = viewModel::toggleBorderEnabled,
             onOpenFullOptics = {
                 showCameraShelf = false
                 showAccessoryDock = true
@@ -931,6 +973,7 @@ fun CameraScreen(
             onToggleLightLeak = viewModel::toggleLightLeak,
             onToggleJitter = viewModel::toggleJitter,
             onToggleTimestamp = viewModel::toggleTimestamp,
+            onToggleBorder = viewModel::toggleBorderEnabled,
             onResetAll = viewModel::resetAccessories,
             onDismiss = { showAccessoryDock = false }
         )

@@ -454,6 +454,7 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
     fun toggleLightLeak() = updateAccessories { it.copy(lightLeakEnabled = !it.lightLeakEnabled) }
     fun toggleJitter() = updateAccessories { it.copy(jitterEnabled = !it.jitterEnabled) }
     fun toggleTimestamp() = updateAccessories { it.copy(timestampEnabled = !it.timestampEnabled) }
+    fun toggleBorderEnabled() = updateAccessories { it.copy(borderEnabled = !it.borderEnabled) }
 
     fun discardPendingShotOne() {
         twoShotStore.discardPendingDraft()

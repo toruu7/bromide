@@ -80,6 +80,7 @@ fun AccessoryDockSheet(
     onToggleLightLeak: () -> Unit,
     onToggleJitter: () -> Unit,
     onToggleTimestamp: () -> Unit,
+    onToggleBorder: () -> Unit,
     onResetAll: () -> Unit,
     onDismiss: () -> Unit
 ) {
@@ -428,6 +429,14 @@ fun AccessoryDockSheet(
                         onClick = {
                             haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                             onToggleTimestamp()
+                        }
+                    )
+                    AccessoryTogglePill(
+                        label = if (accessories.borderEnabled) "Polaroid / Film Frame: On" else "Polaroid / Film Frame: Off",
+                        active = accessories.borderEnabled,
+                        onClick = {
+                            haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                            onToggleBorder()
                         }
                     )
                 }

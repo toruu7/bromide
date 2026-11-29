@@ -80,6 +80,7 @@ fun CameraShelfSheet(
     onCycleStar: () -> Unit,
     onToggleLightLeak: () -> Unit,
     onToggleTimestamp: () -> Unit,
+    onToggleBorder: () -> Unit,
     onOpenFullOptics: () -> Unit,
     onDismiss: () -> Unit
 ) {
@@ -393,6 +394,49 @@ fun CameraShelfSheet(
                         text = "Date",
                         style = MaterialTheme.typography.labelSmall,
                         color = if (accessories.timestampEnabled) OpenFilmColors.MeterAmber else OpenFilmColors.DimMarking
+                    )
+                }
+
+                // Polaroid / 135 Filmstrip Frame On/Off Toggle Orb
+                Column(
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    modifier = Modifier.appleClickable(pressedScale = 0.90f) {
+                        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                        onToggleBorder()
+                    }
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .size(44.dp)
+                            .clip(CircleShape)
+                            .background(if (accessories.borderEnabled) OpenFilmColors.ElevatedCapsule else OpenFilmColors.DeckSurface)
+                            .border(
+                                width = if (accessories.borderEnabled) 1.3.dp else 0.75.dp,
+                                color = if (accessories.borderEnabled) OpenFilmColors.MeterAmber else OpenFilmColors.SubtleRim,
+                                shape = CircleShape
+                            ),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .size(width = 16.dp, height = 20.dp)
+                                .border(
+                                    width = 1.6.dp,
+                                    color = if (accessories.borderEnabled) OpenFilmColors.MeterAmber else OpenFilmColors.DimMarking,
+                                    shape = androidx.compose.foundation.shape.RoundedCornerShape(2.dp)
+                                )
+                                .padding(top = 2.dp, start = 2.dp, end = 2.dp, bottom = 5.dp)
+                                .background(
+                                    if (accessories.borderEnabled) OpenFilmColors.MeterAmber.copy(alpha = 0.35f)
+                                    else Color.Transparent
+                                )
+                        )
+                    }
+                    Spacer(Modifier.height(4.dp))
+                    Text(
+                        text = if (accessories.borderEnabled) "Frame" else "No Frame",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = if (accessories.borderEnabled) OpenFilmColors.MeterAmber else OpenFilmColors.DimMarking
                     )
                 }
             }

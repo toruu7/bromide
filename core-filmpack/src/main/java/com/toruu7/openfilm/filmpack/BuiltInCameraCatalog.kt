@@ -216,64 +216,64 @@ object BuiltInCameraCatalog {
         LookManifest(
             id = "glow_400",
             lutAssetPath = "filmpacks/luts/glow_400.cube",
-            contrast = 1.03f, saturation = 1.04f, shadowLift = 0.022f, warmthShift = 0.07f,
-            halation = HalationConfig(enabled = true, linearThreshold = 0.78f, radiusNorm = 0.024f, strength = 0.46f, tintR = 1.0f, tintG = 0.32f, tintB = 0.10f),
+            contrast = 1.04f, saturation = 1.05f, shadowLift = 0.014f, warmthShift = 0.06f,
+            halation = HalationConfig(enabled = true, linearThreshold = 0.78f, radiusNorm = 0.024f, strength = 0.48f, tintR = 1.0f, tintG = 0.34f, tintB = 0.10f),
             grain = GrainConfig(sizeNorm = 1.22f, intensity = 0.20f, shadowWeight = 0.70f, chromaGrain = 0.14f),
             optics = OpticsConfig(vignetteStrength = 0.18f, vignetteMidpoint = 0.66f),
             defaultMistMode = MistMode.BLACK_MIST_14,
-            defaultGlowIntensity = 0.44f
+            defaultGlowIntensity = 0.56f
         ),
         LookManifest(
             id = "mist_portra",
             lutAssetPath = "filmpacks/luts/mist_portra.cube",
-            contrast = 0.99f, saturation = 0.97f, shadowLift = 0.024f, warmthShift = 0.04f,
-            halation = HalationConfig(enabled = true, linearThreshold = 0.86f, radiusNorm = 0.020f, strength = 0.26f, tintR = 1.0f, tintG = 0.52f, tintB = 0.38f),
+            contrast = 1.00f, saturation = 0.99f, shadowLift = 0.018f, warmthShift = 0.04f,
+            halation = HalationConfig(enabled = true, linearThreshold = 0.84f, radiusNorm = 0.020f, strength = 0.26f, tintR = 1.0f, tintG = 0.52f, tintB = 0.38f),
             grain = GrainConfig(sizeNorm = 1.12f, intensity = 0.16f, shadowWeight = 0.64f, chromaGrain = 0.10f),
             optics = OpticsConfig(vignetteStrength = 0.14f, vignetteMidpoint = 0.70f),
             defaultMistMode = MistMode.WHITE_MIST,
-            defaultGlowIntensity = 0.42f
+            defaultGlowIntensity = 0.58f
         ),
         LookManifest(
             id = "neon_mist",
             lutAssetPath = "filmpacks/luts/neon_mist.cube",
-            contrast = 1.10f, saturation = 1.08f, shadowLift = 0.016f, warmthShift = -0.07f,
-            halation = HalationConfig(enabled = true, linearThreshold = 0.68f, radiusNorm = 0.028f, strength = 0.70f, tintR = 1.0f, tintG = 0.18f, tintB = 0.08f),
+            contrast = 1.12f, saturation = 1.09f, shadowLift = 0.012f, warmthShift = -0.06f,
+            halation = HalationConfig(enabled = true, linearThreshold = 0.66f, radiusNorm = 0.028f, strength = 0.78f, tintR = 1.0f, tintG = 0.20f, tintB = 0.07f),
             grain = GrainConfig(sizeNorm = 1.32f, intensity = 0.24f, shadowWeight = 0.76f, chromaGrain = 0.16f),
             optics = OpticsConfig(vignetteStrength = 0.24f, vignetteMidpoint = 0.62f),
             defaultMistMode = MistMode.BLACK_MIST_12,
-            defaultGlowIntensity = 0.54f
+            defaultGlowIntensity = 0.72f
         ),
         LookManifest(
             id = "kfsf_fade",
             lutAssetPath = "filmpacks/luts/kfsf_fade.cube",
-            contrast = 1.00f, saturation = 0.91f, shadowLift = 0.036f, warmthShift = 0.02f,
-            halation = HalationConfig(enabled = true, linearThreshold = 0.86f, radiusNorm = 0.019f, strength = 0.28f, tintR = 1.0f, tintG = 0.38f, tintB = 0.16f),
+            contrast = 1.01f, saturation = 0.93f, shadowLift = 0.028f, warmthShift = 0.02f,
+            halation = HalationConfig(enabled = true, linearThreshold = 0.84f, radiusNorm = 0.019f, strength = 0.28f, tintR = 1.0f, tintG = 0.38f, tintB = 0.16f),
             grain = GrainConfig(sizeNorm = 1.28f, intensity = 0.24f, shadowWeight = 0.74f, chromaGrain = 0.14f),
             optics = OpticsConfig(vignetteStrength = 0.20f, vignetteMidpoint = 0.64f),
             defaultMistMode = MistMode.BLACK_MIST_14,
-            defaultGlowIntensity = 0.32f,
+            defaultGlowIntensity = 0.44f,
             defaultDustIntensity = 0.16f
         ),
         LookManifest(
             id = "velvet_dream",
             lutAssetPath = "filmpacks/luts/velvet_dream.cube",
-            contrast = 0.97f, saturation = 0.96f, shadowLift = 0.034f, warmthShift = 0.05f,
-            halation = HalationConfig(enabled = true, linearThreshold = 0.76f, radiusNorm = 0.026f, strength = 0.40f, tintR = 1.0f, tintG = 0.44f, tintB = 0.36f),
+            contrast = 0.99f, saturation = 0.99f, shadowLift = 0.024f, warmthShift = 0.05f,
+            halation = HalationConfig(enabled = true, linearThreshold = 0.74f, radiusNorm = 0.026f, strength = 0.42f, tintR = 1.0f, tintG = 0.44f, tintB = 0.36f),
             grain = GrainConfig(sizeNorm = 1.18f, intensity = 0.18f, shadowWeight = 0.66f, chromaGrain = 0.12f),
-            optics = OpticsConfig(edgeBlurStrength = 0.06f, vignetteStrength = 0.16f, vignetteMidpoint = 0.68f),
+            optics = OpticsConfig(edgeBlurStrength = 0.05f, vignetteStrength = 0.16f, vignetteMidpoint = 0.68f),
             defaultMistMode = MistMode.DREAM_GLOW,
-            defaultGlowIntensity = 0.58f,
+            defaultGlowIntensity = 0.74f,
             defaultDustIntensity = 0.12f
         ),
         LookManifest(
             id = "noir_mist",
             lutAssetPath = "filmpacks/luts/noir_mist.cube",
-            contrast = 1.16f, saturation = 0.0f, shadowLift = 0.018f,
-            halation = HalationConfig(enabled = true, linearThreshold = 0.80f, radiusNorm = 0.024f, strength = 0.38f, tintR = 0.98f, tintG = 0.98f, tintB = 1.0f),
+            contrast = 1.18f, saturation = 0.0f, shadowLift = 0.012f,
+            halation = HalationConfig(enabled = true, linearThreshold = 0.78f, radiusNorm = 0.024f, strength = 0.42f, tintR = 0.98f, tintG = 0.98f, tintB = 1.0f),
             grain = GrainConfig(sizeNorm = 1.30f, intensity = 0.26f, shadowWeight = 0.76f, chromaGrain = 0.0f),
             optics = OpticsConfig(vignetteStrength = 0.26f, vignetteMidpoint = 0.62f),
             defaultMistMode = MistMode.BLACK_MIST_12,
-            defaultGlowIntensity = 0.50f
+            defaultGlowIntensity = 0.68f
         )
     ).associateBy { it.id }
 

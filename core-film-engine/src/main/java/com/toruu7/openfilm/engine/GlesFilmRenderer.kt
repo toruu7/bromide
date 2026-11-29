@@ -227,12 +227,18 @@ class GlesFilmRenderer(
             setUniform1i(progOptics, "uFauxIrEnabled", if (look.optics.fauxIrFoliageSwap) 1 else 0)
             setUniform1f(progOptics, "uVignetteStrength", look.optics.vignetteStrength)
             setUniform1f(progOptics, "uVignetteMidpoint", look.optics.vignetteMidpoint)
+            val clarity = when {
+                look.optics.edgeBlurStrength >= 0.12f -> 0.0f
+                look.optics.edgeBlurStrength >= 0.04f -> 0.12f
+                else -> 0.26f
+            }
+            setUniform1f(progOptics, "uMicroClarity", clarity)
             drawFullscreenTriangle()
 
             // --- PASS 2a: Dual Kawase Cine Halation Mip Pyramid + Optional Star Diffraction ---
             if (effectiveHalationStrength > 0.001f || normAcc.starEnabled) {
                 val halThreshold = if (normAcc.halationBoost > 0.05f) {
-                    min(look.halation.linearThreshold, 0.72f)
+                    min(look.halation.linearThreshold, 0.76f)
                 } else {
                     look.halation.linearThreshold
                 }
@@ -241,23 +247,32 @@ class GlesFilmRenderer(
                     baseW = outW,
                     baseH = outH,
                     threshold = halThreshold,
-                    knee = 0.35f,
-                    radiusScale = 1.0f,
+                    knee = 0.16f,
+                    radiusScale = 1.05f,
+                    levels = 5,
+                    prevWeight = 0.36f,
+                    upWeight = 0.78f,
+                    chromaBoost = 1.15f,
                     useFp16 = useFp16,
                     starTarget = starTarget,
                     starRays = normAcc.starRays
                 )
             }
 
-            // --- PASS 2b: Wide-Radius Optical Pro-Mist / Dream Glow Pyramid ---
+            // --- PASS 2b: 6-Level Wide-Radius Optical Pro-Mist / Dream Glow Pyramid ---
             if (effectiveGlowStrength > 0.001f && effectiveMistMode != MistMode.NONE) {
+                val (prevW, upW, radS, chromaB) = mistPyramidParams(effectiveMistMode)
                 glowResultTarget = runKawasePyramid(
                     srcTexId = texB.texId,
                     baseW = outW,
                     baseH = outH,
                     threshold = effectiveMistMode.linearThreshold,
-                    knee = 0.55f,
-                    radiusScale = if (effectiveMistMode == MistMode.DREAM_GLOW) 1.35f else 1.15f,
+                    knee = effectiveMistMode.softKnee,
+                    radiusScale = radS,
+                    levels = 6,
+                    prevWeight = prevW,
+                    upWeight = upW,
+                    chromaBoost = chromaB,
                     useFp16 = useFp16,
                     starTarget = null,
                     starRays = 4
@@ -280,6 +295,7 @@ class GlesFilmRenderer(
                 filterIntensity = 1.0f,
                 outW = outW,
                 outH = outH,
+                glowMode = effectiveMistMode.ordinal,
                 glowStrength = effectiveGlowStrength,
                 glowVeilLift = effectiveMistMode.veilLift,
                 glowTintR = effectiveMistMode.tintR,
@@ -309,9 +325,10 @@ class GlesFilmRenderer(
                 timestampColorInt = tsColor
             )
 
-            // Read back RGBA8 final image cleanly
+            // Read back RGBA8 final image cleanly (respect user Polaroid / 135 frame toggle!)
             val rawBmp = readFramebufferToBitmap(finalTarget)
-            val bordered = applyProceduralBorder(rawBmp, look.borderStyle, profile.shortBadge)
+            val activeBorder = if (normAcc.borderEnabled) look.borderStyle else BorderStyle.NONE
+            val bordered = applyProceduralBorder(rawBmp, activeBorder, profile.shortBadge)
             if (bordered !== rawBmp) rawBmp.recycle()
 
             val duration = SystemClock.elapsedRealtime() - t0
@@ -444,32 +461,47 @@ class GlesFilmRenderer(
             val baseVig = (selectedLook?.optics?.vignetteStrength ?: 0f) * adjustments.filterIntensity * 0.5f
             setUniform1f(progOptics, "uVignetteStrength", (baseVig + adjustments.vignetteIntensity * 0.85f).coerceIn(0f, 1.0f))
             setUniform1f(progOptics, "uVignetteMidpoint", 0.62f)
+            setUniform1f(progOptics, "uMicroClarity", if (hasLut) 0.10f * adjustments.filterIntensity else 0.0f)
             drawFullscreenTriangle()
+
+            // For SDR images without a film LUT active, peak white is 1.0 linear (not 2.4 HDR),
+            // so gently adapt the bright threshold (0.86x) so highlights still bloom authentically while shadows remain 0.000!
+            val sdrThreshScale = if (hasLut) 1.0f else 0.86f
 
             // PASS 2a: Cine Halation Pyramid
             if (effectiveHalation > 0.001f) {
+                val baseHalThresh = if (adjustments.halationStrength > 0.05f) 0.68f else (selectedLook?.halation?.linearThreshold ?: 0.85f)
                 halationTarget = runKawasePyramid(
                     srcTexId = texB.texId,
                     baseW = outW,
                     baseH = outH,
-                    threshold = if (adjustments.halationStrength > 0.05f) 0.58f else (selectedLook?.halation?.linearThreshold ?: 0.85f),
-                    knee = 0.36f,
+                    threshold = baseHalThresh * sdrThreshScale,
+                    knee = 0.16f,
                     radiusScale = 1.05f,
+                    levels = 5,
+                    prevWeight = 0.36f,
+                    upWeight = 0.78f,
+                    chromaBoost = 1.15f,
                     useFp16 = useFp16,
                     starTarget = null,
                     starRays = 4
                 )
             }
 
-            // PASS 2b: Liit Optical Glow / Black & White Pro-Mist Pyramid
+            // PASS 2b: Liit 6-Level Wide-Radius Optical Glow / Black & White Pro-Mist Pyramid
             if (effectiveGlow > 0.001f && effectiveMist != MistMode.NONE) {
+                val (prevW, upW, baseRad, chromaB) = mistPyramidParams(effectiveMist)
                 glowTarget = runKawasePyramid(
                     srcTexId = texB.texId,
                     baseW = outW,
                     baseH = outH,
-                    threshold = effectiveMist.linearThreshold,
-                    knee = 0.55f,
-                    radiusScale = adjustments.glowRadius.coerceIn(0.5f, 1.8f),
+                    threshold = effectiveMist.linearThreshold * sdrThreshScale,
+                    knee = effectiveMist.softKnee,
+                    radiusScale = (baseRad * adjustments.glowRadius.coerceIn(0.55f, 1.75f)).coerceIn(0.6f, 2.2f),
+                    levels = 6,
+                    prevWeight = prevW,
+                    upWeight = upW,
+                    chromaBoost = chromaB,
                     useFp16 = useFp16,
                     starTarget = null,
                     starRays = 4
@@ -499,6 +531,7 @@ class GlesFilmRenderer(
                 filterIntensity = adjustments.filterIntensity,
                 outW = outW,
                 outH = outH,
+                glowMode = effectiveMist.ordinal,
                 glowStrength = effectiveGlow,
                 glowVeilLift = effectiveMist.veilLift,
                 glowTintR = effectiveMist.tintR,
@@ -551,9 +584,24 @@ class GlesFilmRenderer(
         }
     }
 
+    private data class MistPyramidParams(
+        val prevWeight: Float,
+        val upWeight: Float,
+        val radiusScale: Float,
+        val chromaBoost: Float
+    )
+
+    private fun mistPyramidParams(mode: MistMode): MistPyramidParams = when (mode) {
+        MistMode.BLACK_MIST_14 -> MistPyramidParams(prevWeight = 0.28f, upWeight = 0.80f, radiusScale = 1.15f, chromaBoost = 1.06f)
+        MistMode.BLACK_MIST_12 -> MistPyramidParams(prevWeight = 0.22f, upWeight = 0.86f, radiusScale = 1.32f, chromaBoost = 1.10f)
+        MistMode.WHITE_MIST -> MistPyramidParams(prevWeight = 0.20f, upWeight = 0.88f, radiusScale = 1.40f, chromaBoost = 0.96f)
+        MistMode.DREAM_GLOW -> MistPyramidParams(prevWeight = 0.18f, upWeight = 0.90f, radiusScale = 1.48f, chromaBoost = 1.34f)
+        MistMode.NONE -> MistPyramidParams(prevWeight = 0.28f, upWeight = 0.80f, radiusScale = 1.10f, chromaBoost = 1.0f)
+    }
+
     /**
-     * Reusable 5-level Karis Dual Kawase mip pyramid returning a freshly allocated half-res RenderTarget
-     * containing the smooth wide-radius bloom (caller owns deletion of returned target).
+     * Reusable 5/6-level Peak-Aware Karis Dual Kawase mip pyramid returning a freshly allocated half-res RenderTarget
+     * containing smooth wide-radius optical bloom (caller owns deletion of returned target).
      */
     private fun runKawasePyramid(
         srcTexId: Int,
@@ -562,14 +610,19 @@ class GlesFilmRenderer(
         threshold: Float,
         knee: Float,
         radiusScale: Float,
+        levels: Int,
+        prevWeight: Float,
+        upWeight: Float,
+        chromaBoost: Float,
         useFp16: Boolean,
         starTarget: RenderTarget?,
         starRays: Int
     ): RenderTarget {
+        val clampedLevels = levels.coerceIn(4, 6)
         val mipTargets = mutableListOf<RenderTarget>()
         var mw = maxOf(16, baseW / 2)
         var mh = maxOf(16, baseH / 2)
-        for (i in 0 until 5) {
+        for (i in 0 until clampedLevels) {
             mipTargets += createRenderTarget(mw, mh, useFp16)
             mw = maxOf(8, mw / 2)
             mh = maxOf(8, mh / 2)
@@ -584,9 +637,10 @@ class GlesFilmRenderer(
             bindTex2D(0, srcTexId, progBright, "uLinearTex")
             setUniform1f(progBright, "uThreshold", threshold)
             setUniform1f(progBright, "uKnee", knee)
+            setUniform1f(progBright, "uChromaBoost", chromaBoost)
             drawFullscreenTriangle()
 
-            // Progressive downsample mip[0] -> mip[4]
+            // Progressive downsample mip[0] -> mip[levels-1]
             GLES30.glUseProgram(progKawaseDown)
             for (i in 1 until mipTargets.size) {
                 val prev = mipTargets[i - 1]
@@ -607,7 +661,7 @@ class GlesFilmRenderer(
                 drawFullscreenTriangle()
             }
 
-            // Progressive upsample mip[4] -> upTargets[0]
+            // Progressive energy-balanced upsample mip[levels-1] -> upTargets[0]
             GLES30.glUseProgram(progKawaseUp)
             var currentSrc = mipTargets.last()
             for (i in mipTargets.size - 2 downTo 0) {
@@ -616,7 +670,8 @@ class GlesFilmRenderer(
                 bindTex2D(0, currentSrc.texId, progKawaseUp, "uSrcTex")
                 bindTex2D(1, mipTargets[i].texId, progKawaseUp, "uPrevMipTex")
                 setUniform2f(progKawaseUp, "uHalfPixel", (0.5f * radiusScale) / currentSrc.width, (0.5f * radiusScale) / currentSrc.height)
-                setUniform1f(progKawaseUp, "uBlendWeight", 0.72f)
+                setUniform1f(progKawaseUp, "uPrevWeight", prevWeight)
+                setUniform1f(progKawaseUp, "uUpWeight", upWeight)
                 drawFullscreenTriangle()
                 currentSrc = dst
             }
@@ -644,6 +699,7 @@ class GlesFilmRenderer(
         filterIntensity: Float,
         outW: Int,
         outH: Int,
+        glowMode: Int,
         glowStrength: Float,
         glowVeilLift: Float,
         glowTintR: Float,
@@ -685,6 +741,7 @@ class GlesFilmRenderer(
         setUniform1i(progFinish, "uHasLut", if (hasLut) 1 else 0)
         setUniform1f(progFinish, "uFilterIntensity", filterIntensity)
 
+        setUniform1i(progFinish, "uGlowMode", glowMode)
         setUniform1f(progFinish, "uGlowStrength", glowStrength)
         setUniform1f(progFinish, "uGlowVeilLift", glowVeilLift)
         setUniform3f(progFinish, "uGlowTint", glowTintR, glowTintG, glowTintB)

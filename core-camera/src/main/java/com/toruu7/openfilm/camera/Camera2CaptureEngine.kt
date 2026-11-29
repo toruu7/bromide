@@ -1466,23 +1466,74 @@ class Camera2CaptureEngine(
     }
 
     private fun extractLinearSrgbCcm(chars: CameraCharacteristics, res: TotalCaptureResult, physRes: CaptureResult?): FloatArray {
-        val fm = chars.get(CameraCharacteristics.SENSOR_FORWARD_MATRIX1)
-        if (fm != null) {
-            val f = colorTransformToFloat9(fm)
-            val xyzToSrgb = floatArrayOf(
-                3.1338561f, -1.6168667f, -0.4906146f,
-                -0.9787684f, 1.9161415f, 0.0334540f,
-                0.0719453f, -0.2289914f, 1.4052427f
-            )
-            val prod = multiply3x3(xyzToSrgb, f)
-            if (isValidCcm(prod)) return prod
-        }
+        // 1. Prefer live ISP scene-illuminant-interpolated sensor-to-linear-sRGB matrix (already matched to room/daylight/tungsten!)
         val ccmRes = getMeta(res, physRes, CaptureResult.COLOR_CORRECTION_TRANSFORM)
         if (ccmRes != null) {
             val m = colorTransformToFloat9(ccmRes)
-            if (isValidCcm(m)) return m
+            if (isValidCcm(m)) return normalizeCcmRows(m)
         }
+
+        // 2. Fallback: DNG ForwardMatrix1/2 (White-Balanced Camera RGB -> XYZ D50 -> Bradford Linear sRGB D65),
+        // selecting or interpolating the daylight D65 matrix instead of forcing tungsten Standard-A on daylight shots!
+        val xyzD50ToLinearSrgb = floatArrayOf(
+            3.1338561f, -1.6168667f, -0.4906146f,
+            -0.9787684f, 1.9161415f, 0.0334540f,
+            0.0719453f, -0.2289914f, 1.4052427f
+        )
+        val fm1Raw = chars.get(CameraCharacteristics.SENSOR_FORWARD_MATRIX1)?.let { multiply3x3(xyzD50ToLinearSrgb, colorTransformToFloat9(it)) }?.takeIf { isValidCcm(it) }
+        val fm2Raw = chars.get(CameraCharacteristics.SENSOR_FORWARD_MATRIX2)?.let { multiply3x3(xyzD50ToLinearSrgb, colorTransformToFloat9(it)) }?.takeIf { isValidCcm(it) }
+        val ill1 = chars.get(CameraCharacteristics.SENSOR_REFERENCE_ILLUMINANT1) ?: CameraMetadata.SENSOR_REFERENCE_ILLUMINANT1_STANDARD_A
+        val ill2 = chars.get(CameraCharacteristics.SENSOR_REFERENCE_ILLUMINANT2)?.toInt() ?: CameraMetadata.SENSOR_REFERENCE_ILLUMINANT1_D65
+
+        if (fm1Raw != null && fm2Raw != null) {
+            val isIll2Daylight = ill2 == CameraMetadata.SENSOR_REFERENCE_ILLUMINANT1_D65 ||
+                ill2 == CameraMetadata.SENSOR_REFERENCE_ILLUMINANT1_D55 ||
+                ill2 == CameraMetadata.SENSOR_REFERENCE_ILLUMINANT1_D50 ||
+                ill2 == CameraMetadata.SENSOR_REFERENCE_ILLUMINANT1_DAYLIGHT
+            val isIll1Daylight = ill1 == CameraMetadata.SENSOR_REFERENCE_ILLUMINANT1_D65 ||
+                ill1 == CameraMetadata.SENSOR_REFERENCE_ILLUMINANT1_D55 ||
+                ill1 == CameraMetadata.SENSOR_REFERENCE_ILLUMINANT1_D50 ||
+                ill1 == CameraMetadata.SENSOR_REFERENCE_ILLUMINANT1_DAYLIGHT
+
+            val daylightMat = when {
+                isIll2Daylight -> fm2Raw
+                isIll1Daylight -> fm1Raw
+                else -> fm2Raw
+            }
+            val tungstenMat = if (daylightMat === fm2Raw) fm1Raw else fm2Raw
+
+            // Estimate daylight weight [0..1] from neutral color point (high B/R = tungsten, balanced/low B/R = daylight)
+            val neutral = getMeta(res, physRes, CaptureResult.SENSOR_NEUTRAL_COLOR_POINT)
+            val daylightWeight = if (neutral != null && neutral.size >= 3) {
+                val nr = neutral[0].toFloat().coerceAtLeast(0.05f)
+                val nb = neutral[2].toFloat().coerceAtLeast(0.05f)
+                val rbRatio = nr / nb // ~0.55 under 2850K tungsten, ~1.25+ under 6500K daylight
+                ((rbRatio - 0.58f) / 0.65f).coerceIn(0f, 1f)
+            } else {
+                0.85f
+            }
+            val blended = FloatArray(9) { i ->
+                tungstenMat[i] * (1f - daylightWeight) + daylightMat[i] * daylightWeight
+            }
+            return normalizeCcmRows(blended)
+        }
+        if (fm2Raw != null) return normalizeCcmRows(fm2Raw)
+        if (fm1Raw != null) return normalizeCcmRows(fm1Raw)
+
         return floatArrayOf(1.35f, -0.28f, -0.07f, -0.18f, 1.32f, -0.14f, 0.02f, -0.34f, 1.32f)
+    }
+
+    private fun normalizeCcmRows(m: FloatArray): FloatArray {
+        val out = m.copyOf()
+        for (row in 0 until 3) {
+            val s = out[row * 3] + out[row * 3 + 1] + out[row * 3 + 2]
+            if (s in 0.72f..1.38f) {
+                out[row * 3] /= s
+                out[row * 3 + 1] /= s
+                out[row * 3 + 2] /= s
+            }
+        }
+        return out
     }
 
     private fun extractLensShadingMap(res: TotalCaptureResult, physRes: CaptureResult?): Triple<FloatArray?, Int, Int> {
@@ -1553,7 +1604,12 @@ class Camera2CaptureEngine(
     private fun isValidCcm(m: FloatArray): Boolean {
         if (m.any { !it.isFinite() }) return false
         val trace = m[0] + m[4] + m[8]
-        return trace in 1.2f..9.0f
+        if (trace !in 1.4f..8.5f) return false
+        for (row in 0 until 3) {
+            val rowSum = m[row * 3] + m[row * 3 + 1] + m[row * 3 + 2]
+            if (rowSum !in 0.72f..1.38f) return false
+        }
+        return true
     }
 
     private fun halfBitsToFloat(h: Int): Float {
