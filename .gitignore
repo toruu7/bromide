@@ -1,0 +1,23 @@
+# Gradle & Kotlin caches
+.gradle/
+.kotlin/
+**/build/
+**/.cxx/
+
+# Local environment & signing secrets
+local.properties
+*.jks
+*.keystore
+*.p12
+
+# IDE files
+.idea/
+*.iml
+*.ipr
+*.iws
+.vscode/
+
+# OS metadata
+.DS_Store
+Thumbs.db
+desktop.ini

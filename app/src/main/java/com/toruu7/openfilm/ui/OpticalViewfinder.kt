@@ -1,0 +1,491 @@
+package com.toruu7.openfilm.ui
+
+import android.graphics.BitmapFactory
+import android.graphics.Matrix
+import android.graphics.SurfaceTexture
+import android.os.SystemClock
+import android.view.Surface
+import android.view.TextureView
+import androidx.compose.animation.core.FastOutSlowInEasing
+import androidx.compose.animation.core.Spring
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.snap
+import androidx.compose.animation.core.spring
+import androidx.compose.animation.core.tween
+import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.Image
+import androidx.compose.foundation.background
+import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableLongStateOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
+import androidx.compose.ui.draw.blur
+import androidx.compose.ui.draw.clipToBounds
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.ImageBitmap
+import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.drawscope.rotate
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import androidx.compose.ui.viewinterop.AndroidView
+import com.toruu7.openfilm.filmpack.AccessoryState
+import com.toruu7.openfilm.filmpack.AspectRatioSpec
+import com.toruu7.openfilm.filmpack.FisheyeMode
+import com.toruu7.openfilm.filmpack.ShootingMode
+import com.toruu7.openfilm.session.PendingTwoShotDraft
+import com.toruu7.openfilm.session.TwoShotMode
+import com.toruu7.openfilm.ui.theme.OpenFilmColors
+import kotlinx.coroutines.delay
+import java.io.File
+import java.util.concurrent.atomic.AtomicInteger
+import kotlin.math.abs
+
+/**
+ * Framing-accurate Dazz Cam-inspired optical viewfinder:
+ * - Center-cropped hardware TextureView (zero stretching)
+ * - Exact aspect-ratio matte with precision corner optical brackets
+ * - Optional Rule-of-Thirds grid (#) and live accelerometer Horizon Level (+)
+ * - Compact Optical Window vs Full Viewfinder framing mode
+ * - Double Exposure Shot-1 ghost overlay, Half-Frame 1/2 badge, self-timer countdown, and spring tap-to-focus
+ */
+@Composable
+fun OpticalViewfinder(
+    aspectRatio: AspectRatioSpec,
+    shootingMode: ShootingMode,
+    accessories: AccessoryState,
+    isCameraReady: Boolean,
+    lensSwitchSeq: Int,
+    targetFocalMm: Int,
+    showGrid: Boolean,
+    showLevel: Boolean,
+    horizonRollDeg: Float,
+    opticalWindowMode: Boolean,
+    timerCountdown: Int,
+    pendingDraft: PendingTwoShotDraft?,
+    shutterFlashPulse: Boolean,
+    onSurfaceReady: (Surface) -> Unit,
+    onSurfaceDestroyed: () -> Unit,
+    onTapFocus: (Float, Float) -> Unit,
+    modifier: Modifier = Modifier
+) {
+    var focusPoint by remember { mutableStateOf<Offset?>(null) }
+    var focusTriggerId by remember { mutableIntStateOf(0) }
+
+    // Smooth optical frozen-frame crossfade state for physical lens switches (0.6x / 1x / 3x / Front)
+    var textureViewRef by remember { mutableStateOf<TextureView?>(null) }
+    var frozenFrame by remember { mutableStateOf<ImageBitmap?>(null) }
+    var showingFrozen by remember { mutableStateOf(false) }
+    var glideTargetScale by remember { mutableStateOf(1f) }
+    var lastFocalMm by remember { mutableIntStateOf(targetFocalMm) }
+    var switchStartedAtMs by remember { mutableLongStateOf(0L) }
+    var sawCameraNotReady by remember { mutableStateOf(false) }
+    val awaitingFreshFrames = remember { AtomicInteger(0) }
+
+    val latestCameraReady by rememberUpdatedState(isCameraReady)
+    val latestShowingFrozen by rememberUpdatedState(showingFrozen)
+    val latestSawNotReady by rememberUpdatedState(sawCameraNotReady)
+    val latestSwitchStartMs by rememberUpdatedState(switchStartedAtMs)
+
+    LaunchedEffect(isCameraReady) {
+        if (!isCameraReady && showingFrozen) {
+            sawCameraNotReady = true
+        }
+    }
+
+    LaunchedEffect(lensSwitchSeq) {
+        if (lensSwitchSeq <= 0) return@LaunchedEffect
+        val snap = runCatching { textureViewRef?.getBitmap(360, 480) }.getOrNull()
+        glideTargetScale = when {
+            targetFocalMm > lastFocalMm -> 1.055f
+            targetFocalMm < lastFocalMm -> 0.955f
+            else -> 1.0f
+        }
+        lastFocalMm = targetFocalMm
+        if (snap != null) {
+            frozenFrame = snap.asImageBitmap()
+            switchStartedAtMs = SystemClock.elapsedRealtime()
+            sawCameraNotReady = !isCameraReady
+            awaitingFreshFrames.set(1)
+            showingFrozen = true
+            // Safety ceiling well above physical sensor power-up time so the blurred frame never blinks early
+            delay(1600L)
+            if (showingFrozen) {
+                showingFrozen = false
+            }
+        }
+    }
+
+    val frozenAlpha by animateFloatAsState(
+        targetValue = if (showingFrozen) 1f else 0f,
+        animationSpec = if (showingFrozen) snap() else tween(durationMillis = 150, easing = FastOutSlowInEasing),
+        label = "lensFrozenAlpha"
+    )
+    val frozenScale by animateFloatAsState(
+        targetValue = if (showingFrozen) glideTargetScale else 1f,
+        animationSpec = tween(durationMillis = 170, easing = FastOutSlowInEasing),
+        label = "lensFrozenScale"
+    )
+    LaunchedEffect(showingFrozen, frozenAlpha) {
+        if (!showingFrozen && frozenAlpha <= 0.01f && frozenFrame != null) {
+            frozenFrame = null
+        }
+    }
+
+    val targetAspectRaw = when (aspectRatio) {
+        AspectRatioSpec.RATIO_3_2 -> 2f / 3f
+        AspectRatioSpec.RATIO_4_3 -> 3f / 4f
+        AspectRatioSpec.RATIO_1_1 -> 1f
+        AspectRatioSpec.RATIO_6_7 -> 6f / 7f
+    }
+    val animatedPortraitAspect by animateFloatAsState(
+        targetValue = targetAspectRaw,
+        animationSpec = spring(dampingRatio = Spring.DampingRatioNoBouncy, stiffness = Spring.StiffnessMediumLow),
+        label = "aspectMatteAnim"
+    )
+    // Only dim on cold camera startup before any frame exists; physical lens switches use blurred frozenFrame crossfade!
+    val coldStartupScrimAlpha by animateFloatAsState(
+        targetValue = if (isCameraReady || frozenFrame != null) 0f else 0.72f,
+        animationSpec = tween(durationMillis = 180, easing = FastOutSlowInEasing),
+        label = "coldStartScrim"
+    )
+
+    val focusScale by animateFloatAsState(
+        targetValue = if (focusPoint != null) 1.0f else 1.35f,
+        animationSpec = spring(dampingRatio = Spring.DampingRatioNoBouncy, stiffness = Spring.StiffnessMedium),
+        label = "focusReticleScale"
+    )
+    val flashAlpha by animateFloatAsState(
+        targetValue = if (shutterFlashPulse) 0.72f else 0f,
+        animationSpec = spring(dampingRatio = Spring.DampingRatioNoBouncy, stiffness = Spring.StiffnessHigh),
+        label = "shutterPulse"
+    )
+    val windowInsetScale by animateFloatAsState(
+        targetValue = if (opticalWindowMode) 0.78f else 1.0f,
+        animationSpec = spring(dampingRatio = Spring.DampingRatioNoBouncy, stiffness = Spring.StiffnessMediumLow),
+        label = "opticalWindowScale"
+    )
+
+    LaunchedEffect(focusTriggerId) {
+        if (focusPoint != null) {
+            delay(1000)
+            focusPoint = null
+        }
+    }
+
+    val ghostBitmap = remember(pendingDraft?.firstShot?.proxyThumbnailPath) {
+        val path = pendingDraft?.firstShot?.proxyThumbnailPath
+        if (path != null && File(path).exists()) {
+            runCatching { BitmapFactory.decodeFile(path)?.asImageBitmap() }.getOrNull()
+        } else null
+    }
+
+    Box(
+        modifier = modifier
+            .clipToBounds()
+            .background(OpenFilmColors.PureBlack)
+            .pointerInput(Unit) {
+                detectTapGestures { offset ->
+                    focusPoint = offset
+                    focusTriggerId++
+                    val nx = (offset.x / size.width.coerceAtLeast(1)).coerceIn(0f, 1f)
+                    val ny = (offset.y / size.height.coerceAtLeast(1)).coerceIn(0f, 1f)
+                    onTapFocus(nx, ny)
+                }
+            }
+    ) {
+        AndroidView(
+            modifier = Modifier.fillMaxSize(),
+            factory = { ctx ->
+                TextureView(ctx).apply {
+                    textureViewRef = this
+                    fun applyCenterCropTransform(viewW: Int, viewH: Int) {
+                        if (viewW <= 0 || viewH <= 0) return
+                        val bufferAspectPortrait = 1080f / 1440f
+                        val viewAspect = viewW.toFloat() / viewH.toFloat()
+                        var scaleX = 1f
+                        var scaleY = 1f
+                        if (viewAspect > bufferAspectPortrait) {
+                            scaleY = viewAspect / bufferAspectPortrait
+                        } else {
+                            scaleX = bufferAspectPortrait / viewAspect
+                        }
+                        val matrix = Matrix().apply {
+                            setScale(scaleX, scaleY, viewW * 0.5f, viewH * 0.5f)
+                        }
+                        setTransform(matrix)
+                    }
+
+                    surfaceTextureListener = object : TextureView.SurfaceTextureListener {
+                        private var activeSurface: Surface? = null
+                        override fun onSurfaceTextureAvailable(st: SurfaceTexture, w: Int, h: Int) {
+                            st.setDefaultBufferSize(1440, 1080)
+                            applyCenterCropTransform(w, h)
+                            val surf = Surface(st)
+                            activeSurface = surf
+                            onSurfaceReady(surf)
+                        }
+
+                        override fun onSurfaceTextureSizeChanged(st: SurfaceTexture, w: Int, h: Int) {
+                            applyCenterCropTransform(w, h)
+                        }
+
+                        override fun onSurfaceTextureDestroyed(st: SurfaceTexture): Boolean {
+                            onSurfaceDestroyed()
+                            activeSurface?.release()
+                            activeSurface = null
+                            return true
+                        }
+
+                        override fun onSurfaceTextureUpdated(st: SurfaceTexture) {
+                            if (latestShowingFrozen && latestCameraReady) {
+                                val elapsed = SystemClock.elapsedRealtime() - latestSwitchStartMs
+                                // Ignore trailing frames from the previous lens before the new session starts streaming
+                                if ((latestSawNotReady || elapsed >= 90L) && awaitingFreshFrames.get() > 0) {
+                                    if (awaitingFreshFrames.decrementAndGet() <= 0) {
+                                        showingFrozen = false
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        )
+
+        // Butter-smooth blurred optical frozen-frame crossfade during physical lens switching
+        val snapImg = frozenFrame
+        if (snapImg != null && frozenAlpha > 0.01f) {
+            Image(
+                bitmap = snapImg,
+                contentDescription = null,
+                contentScale = ContentScale.Crop,
+                modifier = Modifier
+                    .fillMaxSize()
+                    .graphicsLayer {
+                        alpha = frozenAlpha
+                        scaleX = frozenScale
+                        scaleY = frozenScale
+                    }
+                    .blur(10.dp)
+            )
+        }
+
+        // Double Exposure Shot-1 live onion-skin alignment preview
+        if (pendingDraft?.mode == TwoShotMode.DOUBLE_EXPOSURE && ghostBitmap != null) {
+            Image(
+                bitmap = ghostBitmap,
+                contentDescription = "First exposure alignment overlay",
+                contentScale = ContentScale.Crop,
+                modifier = Modifier
+                    .fillMaxSize()
+                    .alpha(0.42f)
+            )
+        }
+
+        // Precision Matte Framing, Corner Optical Brackets, Grid (#), Live Horizon Level (+), Fisheye/Prism Guides
+        Canvas(modifier = Modifier.fillMaxSize()) {
+            val viewW = size.width
+            val viewH = size.height
+            val targetPortraitAspect = animatedPortraitAspect
+            val availW = viewW * windowInsetScale
+            val availH = viewH * windowInsetScale
+            val availAspect = availW / availH.coerceAtLeast(1f)
+            val frameW: Float
+            val frameH: Float
+            if (availAspect > targetPortraitAspect) {
+                frameH = availH
+                frameW = availH * targetPortraitAspect
+            } else {
+                frameW = availW
+                frameH = availW / targetPortraitAspect
+            }
+            val left = (viewW - frameW) * 0.5f
+            val top = (viewH - frameH) * 0.5f
+            val matteColor = if (opticalWindowMode) Color(0xF5000000) else Color(0xCC000000)
+
+            // Matte masks around exact capture crop (Ref 1 & Ref 2: bright-line rounded white rangefinder frame when compact!)
+            if (opticalWindowMode) {
+                val veil = Color(0x6E000000)
+                if (top > 0.5f) {
+                    drawRect(veil, Offset.Zero, Size(viewW, top))
+                    drawRect(veil, Offset(0f, top + frameH), Size(viewW, viewH - (top + frameH)))
+                }
+                if (left > 0.5f) {
+                    drawRect(veil, Offset(0f, top), Size(left, frameH))
+                    drawRect(veil, Offset(left + frameW, top), Size(viewW - (left + frameW), frameH))
+                }
+                // Crisp Dazz Cam bright-line rounded white frameline (matches Ref 1 & Ref 2!)
+                drawRoundRect(
+                    color = Color.White.copy(alpha = 0.92f),
+                    topLeft = Offset(left, top),
+                    size = Size(frameW.coerceAtLeast(1f), frameH.coerceAtLeast(1f)),
+                    cornerRadius = androidx.compose.ui.geometry.CornerRadius(10.dp.toPx()),
+                    style = Stroke(width = 1.6.dp.toPx())
+                )
+            } else {
+                // Full viewfinder mode: subtle matte only if aspect ratio leaves bars; never chop outer rounded corners!
+                if (top > 2f) {
+                    drawRect(matteColor, Offset.Zero, Size(viewW, top))
+                    drawRect(matteColor, Offset(0f, top + frameH), Size(viewW, viewH - (top + frameH)))
+                    drawLine(Color.White.copy(alpha = 0.14f), Offset(left, top), Offset(left + frameW, top), 1f)
+                    drawLine(Color.White.copy(alpha = 0.14f), Offset(left, top + frameH), Offset(left + frameW, top + frameH), 1f)
+                }
+                if (left > 2f) {
+                    drawRect(matteColor, Offset(0f, top), Size(left, frameH))
+                    drawRect(matteColor, Offset(left + frameW, top), Size(viewW - (left + frameW), frameH))
+                    drawLine(Color.White.copy(alpha = 0.14f), Offset(left, top), Offset(left, top + frameH), 1f)
+                    drawLine(Color.White.copy(alpha = 0.14f), Offset(left + frameW, top), Offset(left + frameW, top + frameH), 1f)
+                }
+            }
+
+            // Toggleable Rule-of-Thirds Grid (#)
+            if (showGrid) {
+                val gridColor = Color.White.copy(alpha = 0.15f)
+                for (i in 1..2) {
+                    val gx = left + frameW * (i / 3f)
+                    val gy = top + frameH * (i / 3f)
+                    drawLine(gridColor, Offset(gx, top), Offset(gx, top + frameH), strokeWidth = 1f)
+                    drawLine(gridColor, Offset(left, gy), Offset(left + frameW, gy), strokeWidth = 1f)
+                }
+            }
+
+            // Live Accelerometer Horizon Level Crosshair (+) — Dazz Cam signature tool
+            if (showLevel) {
+                val cx = left + frameW * 0.5f
+                val cy = top + frameH * 0.5f
+                val isLevel = abs(horizonRollDeg) < 1.6f
+                val fixedColor = Color.White.copy(alpha = 0.45f)
+                val barColor = if (isLevel) OpenFilmColors.MeterAmber else Color.White.copy(alpha = 0.85f)
+                // Fixed outer horizon reference notches
+                drawLine(fixedColor, Offset(cx - 56f, cy), Offset(cx - 34f, cy), 1.5f, StrokeCap.Round)
+                drawLine(fixedColor, Offset(cx + 34f, cy), Offset(cx + 56f, cy), 1.5f, StrokeCap.Round)
+                // Rotating live spirit-level crosshair
+                rotate(degrees = -horizonRollDeg.coerceIn(-45f, 45f), pivot = Offset(cx, cy)) {
+                    drawLine(barColor, Offset(cx - 26f, cy), Offset(cx + 26f, cy), 2.2f, StrokeCap.Round)
+                    drawLine(barColor, Offset(cx, cy - 10f), Offset(cx, cy + 10f), 1.8f, StrokeCap.Round)
+                }
+            }
+
+            // Fisheye F circular mask ring
+            if (accessories.fisheye == FisheyeMode.FULL_CIRCLE) {
+                val radius = minOf(frameW, frameH) * 0.48f
+                drawCircle(
+                    color = OpenFilmColors.MeterAmber.copy(alpha = 0.72f),
+                    radius = radius,
+                    center = Offset(left + frameW * 0.5f, top + frameH * 0.5f),
+                    style = Stroke(width = 1.6.dp.toPx())
+                )
+            }
+
+            // Prism optical refraction split ticks
+            if (accessories.prismEnabled) {
+                val cx = left + frameW * 0.5f
+                drawLine(Color(0x665AC8FA), Offset(cx - 10f, top + 20f), Offset(cx - 10f, top + frameH - 20f), 1.2f)
+                drawLine(Color(0x66FF453A), Offset(cx + 10f, top + 20f), Offset(cx + 10f, top + frameH - 20f), 1.2f)
+            }
+
+            // Animated spring tap-to-focus bracket reticle
+            focusPoint?.let { pt ->
+                val r = 28.dp.toPx() * focusScale
+                val c = OpenFilmColors.MeterAmber
+                drawRect(
+                    color = c,
+                    topLeft = Offset(pt.x - r, pt.y - r),
+                    size = Size(r * 2f, r * 2f),
+                    style = Stroke(width = 1.5.dp.toPx())
+                )
+                drawCircle(color = c, radius = 2.dp.toPx(), center = pt)
+            }
+        }
+
+        // Rangefinder focal-length label floating cleanly above bright-line frame (Ref 1 & Ref 2)
+        if (opticalWindowMode) {
+            Text(
+                text = "${targetFocalMm}mm",
+                style = MaterialTheme.typography.labelMedium,
+                color = Color.White.copy(alpha = 0.92f),
+                modifier = Modifier
+                    .align(Alignment.TopCenter)
+                    .padding(top = 48.dp)
+            )
+        }
+
+        // Half-Frame Diptych quiet step indicator
+        if (shootingMode == ShootingMode.HALF_FRAME_DIPTYCH) {
+            val stepLabel = if (pendingDraft?.mode == TwoShotMode.HALF_FRAME_DIPTYCH) {
+                "HALF 2/2"
+            } else {
+                "HALF 1/2"
+            }
+            Box(
+                modifier = Modifier
+                    .align(Alignment.TopEnd)
+                    .padding(top = 12.dp, end = 12.dp)
+                    .background(Color(0xB3000000), RoundedCornerShape(4.dp))
+                    .padding(horizontal = 8.dp, vertical = 3.dp)
+            ) {
+                Text(
+                    text = stepLabel,
+                    style = MaterialTheme.typography.labelSmall,
+                    color = OpenFilmColors.MeterAmber
+                )
+            }
+        }
+
+        // Live Self-Timer Countdown Overlay (3, 2, 1)
+        if (timerCountdown > 0) {
+            Box(
+                modifier = Modifier.fillMaxSize(),
+                contentAlignment = Alignment.Center
+            ) {
+                Text(
+                    text = timerCountdown.toString(),
+                    color = OpenFilmColors.Ivory.copy(alpha = 0.92f),
+                    fontSize = 72.sp,
+                    fontWeight = FontWeight.Light
+                )
+            }
+        }
+
+        // Cold startup veil only before the very first camera frame appears
+        if (coldStartupScrimAlpha > 0.02f) {
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .background(Color.Black.copy(alpha = coldStartupScrimAlpha))
+            )
+        }
+
+        // Mechanical focal-plane shutter blackout pulse
+        if (flashAlpha > 0.01f) {
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .background(Color.Black.copy(alpha = flashAlpha))
+            )
+        }
+    }
+}

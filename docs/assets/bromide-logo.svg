@@ -1,0 +1,67 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512">
+  <defs>
+    <radialGradient id="chassisBg" cx="50%" cy="40%" r="68%">
+      <stop offset="0%" stop-color="#26262D" />
+      <stop offset="58%" stop-color="#131317" />
+      <stop offset="100%" stop-color="#08080A" />
+    </radialGradient>
+    <radialGradient id="ambientHalo" cx="50%" cy="50%" r="50%">
+      <stop offset="0%" stop-color="#FF9F0A" stop-opacity="0.34" />
+      <stop offset="58%" stop-color="#FF4D1A" stop-opacity="0.16" />
+      <stop offset="100%" stop-color="#000000" stop-opacity="0" />
+    </radialGradient>
+    <linearGradient id="titaniumRing" x1="18%" y1="12%" x2="82%" y2="88%">
+      <stop offset="0%" stop-color="#F2F2F7" />
+      <stop offset="38%" stop-color="#B0B0BC" />
+      <stop offset="80%" stop-color="#585862" />
+      <stop offset="100%" stop-color="#8A8A96" />
+    </linearGradient>
+    <radialGradient id="halationGlow" cx="50%" cy="50%" r="50%">
+      <stop offset="60%" stop-color="#000000" stop-opacity="0" />
+      <stop offset="81%" stop-color="#FFB800" stop-opacity="0.95" />
+      <stop offset="93%" stop-color="#FF521A" stop-opacity="0.78" />
+      <stop offset="100%" stop-color="#FF3B1A" stop-opacity="0" />
+    </radialGradient>
+    <linearGradient id="amberStroke" x1="20%" y1="15%" x2="80%" y2="85%">
+      <stop offset="0%" stop-color="#FFD460" />
+      <stop offset="52%" stop-color="#FF9F0A" />
+      <stop offset="100%" stop-color="#FF4E24" />
+    </linearGradient>
+    <radialGradient id="lensGlass" cx="42%" cy="38%" r="58%">
+      <stop offset="0%" stop-color="#28395C" />
+      <stop offset="54%" stop-color="#111726" />
+      <stop offset="100%" stop-color="#06070B" />
+    </radialGradient>
+    <linearGradient id="rimHighlight" x1="0%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.22" />
+      <stop offset="100%" stop-color="#FFFFFF" stop-opacity="0.04" />
+    </linearGradient>
+  </defs>
+
+  <!-- Continuous Apple squircle icon body -->
+  <rect x="16" y="16" width="480" height="480" rx="112" fill="url(#chassisBg)" />
+  <rect x="18" y="18" width="476" height="476" rx="110" fill="none" stroke="url(#rimHighlight)" stroke-width="3" />
+
+  <!-- Subtle darkroom halation glow behind lens -->
+  <circle cx="256" cy="256" r="196" fill="url(#ambientHalo)" />
+
+  <!-- Outer machined brushed-titanium barrel -->
+  <circle cx="256" cy="256" r="158" fill="url(#titaniumRing)" />
+  <circle cx="256" cy="256" r="140" fill="#0B0B0E" />
+  <circle cx="256" cy="256" r="129" fill="none" stroke="#FFFFFF" stroke-opacity="0.20" stroke-width="2.5" />
+
+  <!-- Signature Bromide amber-to-crimson optical halation ring -->
+  <circle cx="256" cy="256" r="114" fill="url(#halationGlow)" />
+  <circle cx="256" cy="256" r="98" fill="none" stroke="url(#amberStroke)" stroke-width="10" />
+
+  <!-- Multi-coated sapphire optical lens glass -->
+  <circle cx="256" cy="256" r="86" fill="url(#lensGlass)" />
+  <circle cx="256" cy="256" r="42" fill="#040508" />
+
+  <!-- Optical specular coating reflections -->
+  <path d="M198,218 A62,62 0 0,1 243,185" fill="none" stroke="#FFFFFF" stroke-opacity="0.86" stroke-width="11" stroke-linecap="round" />
+  <circle cx="298" cy="298" r="12" fill="#FFB84D" fill-opacity="0.62" />
+
+  <!-- Rangefinder crimson index dot -->
+  <circle cx="386" cy="126" r="16" fill="#FF453A" />
+</svg>

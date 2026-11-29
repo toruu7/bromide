@@ -1,0 +1,4 @@
+-keepattributes *Annotation*, Signature, InnerClasses, EnclosingMethod
+-keep class com.toruu7.openfilm.camera.NativeHdrPlusBridge { *; }
+-keep class com.toruu7.openfilm.contract.** { *; }
+-keep class com.toruu7.openfilm.filmpack.** { *; }

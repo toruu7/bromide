@@ -1,0 +1,107 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:aapt="http://schemas.android.com/aapt"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+
+    <!-- Outer machined brushed-titanium lens ring -->
+    <path android:pathData="M54,24a30,30 0 1,0 0,60a30,30 0 1,0 0,-60z">
+        <aapt:attr name="android:fillColor">
+            <gradient
+                android:type="linear"
+                android:startX="34"
+                android:startY="24"
+                android:endX="74"
+                android:endY="84">
+                <item android:color="#FFF0F0F5" android:offset="0.0" />
+                <item android:color="#FFB2B2BC" android:offset="0.38" />
+                <item android:color="#FF5C5C66" android:offset="0.82" />
+                <item android:color="#FF8C8C96" android:offset="1.0" />
+            </gradient>
+        </aapt:attr>
+    </path>
+
+    <!-- Recessed anodized lens barrel -->
+    <path
+        android:fillColor="#FF0C0C0F"
+        android:pathData="M54,27.5a26.5,26.5 0 1,0 0,53a26.5,26.5 0 1,0 0,-53z" />
+
+    <!-- Fine machined inner chrome thread hairline -->
+    <path
+        android:fillColor="#00000000"
+        android:strokeColor="#38FFFFFF"
+        android:strokeWidth="0.9"
+        android:pathData="M54,29.5a24.5,24.5 0 1,0 0,49a24.5,24.5 0 1,0 0,-49z" />
+
+    <!-- Signature Bromide amber-to-crimson halation optical ring -->
+    <path android:pathData="M54,32.5a21.5,21.5 0 1,0 0,43a21.5,21.5 0 1,0 0,-43z">
+        <aapt:attr name="android:fillColor">
+            <gradient
+                android:type="radial"
+                android:centerX="54"
+                android:centerY="54"
+                android:gradientRadius="21.5">
+                <item android:color="#00000000" android:offset="0.62" />
+                <item android:color="#FFFFB800" android:offset="0.82" />
+                <item android:color="#FFFF541A" android:offset="0.93" />
+                <item android:color="#00FF3B1A" android:offset="1.0" />
+            </gradient>
+        </aapt:attr>
+    </path>
+
+    <!-- Crisp glowing amber optical aperture ring -->
+    <path
+        android:fillColor="#00000000"
+        android:strokeWidth="2.1"
+        android:pathData="M54,35.5a18.5,18.5 0 1,0 0,37a18.5,18.5 0 1,0 0,-37z">
+        <aapt:attr name="android:strokeColor">
+            <gradient
+                android:type="linear"
+                android:startX="38"
+                android:startY="35"
+                android:endX="70"
+                android:endY="73">
+                <item android:color="#FFFFD25A" android:offset="0.0" />
+                <item android:color="#FFFF9F0A" android:offset="0.52" />
+                <item android:color="#FFFF5226" android:offset="1.0" />
+            </gradient>
+        </aapt:attr>
+    </path>
+
+    <!-- Multi-coated sapphire optical lens glass -->
+    <path android:pathData="M54,37.8a16.2,16.2 0 1,0 0,32.4a16.2,16.2 0 1,0 0,-32.4z">
+        <aapt:attr name="android:fillColor">
+            <gradient
+                android:type="radial"
+                android:centerX="49"
+                android:centerY="48"
+                android:gradientRadius="18">
+                <item android:color="#FF253452" android:offset="0.0" />
+                <item android:color="#FF111726" android:offset="0.55" />
+                <item android:color="#FF06070B" android:offset="1.0" />
+            </gradient>
+        </aapt:attr>
+    </path>
+
+    <!-- Deep dark center aperture pupil -->
+    <path
+        android:fillColor="#FF040508"
+        android:pathData="M54,46a8,8 0 1,0 0,16a8,8 0 1,0 0,-16z" />
+
+    <!-- Primary curved glass coating glint (top-left) -->
+    <path
+        android:fillColor="#D9FFFFFF"
+        android:pathData="M43.2,46.8a11.8,11.8 0 0,1 8.4,-6.3a1.4,1.4 0 0,1 0.6,2.7a9.2,9.2 0 0,0 -6.5,4.9a1.4,1.4 0 0,1 -2.5,-1.3z" />
+
+    <!-- Subtle warm amber secondary lens reflection (bottom-right) -->
+    <path
+        android:fillColor="#99FFB84D"
+        android:pathData="M61.6,61.6a2.3,2.3 0 1,0 0,4.6a2.3,2.3 0 1,0 0,-4.6z" />
+
+    <!-- Rangefinder crimson index dot -->
+    <path
+        android:fillColor="#FFFF453A"
+        android:pathData="M78.5,27a3.0,3.0 0 1,0 0,6a3.0,3.0 0 1,0 0,-6z" />
+</vector>

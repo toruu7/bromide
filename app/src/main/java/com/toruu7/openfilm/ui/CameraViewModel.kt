@@ -1,0 +1,601 @@
+package com.toruu7.openfilm.ui
+
+import android.app.Application
+import android.content.ContentUris
+import android.content.ContentValues
+import android.graphics.Bitmap
+import android.net.Uri
+import android.os.Environment
+import android.provider.MediaStore
+import android.view.Surface
+import androidx.lifecycle.AndroidViewModel
+import androidx.lifecycle.viewModelScope
+import com.toruu7.openfilm.OpenFilmApp
+import com.toruu7.openfilm.contract.CaptureEngineState
+import com.toruu7.openfilm.contract.CaptureRequestSpec
+import com.toruu7.openfilm.contract.CaptureTier
+import com.toruu7.openfilm.contract.CaptureTrace
+import com.toruu7.openfilm.contract.DeviceCapabilityReport
+import com.toruu7.openfilm.contract.LensRole
+import com.toruu7.openfilm.engine.DarkroomRenderEngine
+import com.toruu7.openfilm.filmpack.AccessoryState
+import com.toruu7.openfilm.filmpack.BuiltInCameraCatalog
+import com.toruu7.openfilm.filmpack.CameraProfile
+import com.toruu7.openfilm.filmpack.DoubleExposureBlend
+import com.toruu7.openfilm.filmpack.FisheyeMode
+import com.toruu7.openfilm.filmpack.FlashGelColor
+import com.toruu7.openfilm.filmpack.MistMode
+import com.toruu7.openfilm.filmpack.ShootingMode
+import com.toruu7.openfilm.session.FilmRollItem
+import com.toruu7.openfilm.session.PendingTwoShotDraft
+import com.toruu7.openfilm.session.RenderJob
+import com.toruu7.openfilm.session.RenderJobKind
+import com.toruu7.openfilm.session.TwoShotMode
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import java.io.File
+import java.util.UUID
+import java.util.concurrent.atomic.AtomicReference
+
+enum class DialMode {
+    EXPOSURE,
+    TEMPERATURE
+}
+
+data class SavedMediaPhoto(
+    val uri: Uri,
+    val displayName: String,
+    val dateTakenMs: Long,
+    val width: Int,
+    val height: Int
+)
+
+data class CameraUiState(
+    val selectedCamera: CameraProfile = BuiltInCameraCatalog.cameraById("solaris_35"),
+    val accessories: AccessoryState = AccessoryState(timestampEnabled = true),
+    val evBias: Float = 0f,
+    val wbKelvin: Int? = null,
+    val activeDialMode: DialMode = DialMode.EXPOSURE,
+    val dialExpanded: Boolean = true,
+    val flashEnabled: Boolean = false,
+    val timerSeconds: Int = 0,          // 0, 3, 10 (exact Dazz Cam self-timer)
+    val timerCountdown: Int = 0,        // >0 while counting down
+    val showGrid: Boolean = true,       // # Composition grid toggle
+    val showLevel: Boolean = false,     // + Live horizon level crosshair toggle
+    val opticalWindowMode: Boolean = false, // Dazz Cam compact optical viewfinder window vs full viewfinder
+    val saveDngOverride: Boolean? = null,
+    val horizonRollDeg: Float = 0f,
+    val frontScreenFlashColor: Long? = null,
+    val shutterFlashPulse: Boolean = false,
+    val statusBanner: String? = null,
+    val deviceRotationDegrees: Int = 0,
+    val requestedLensRole: LensRole? = null,
+    val lensSwitchSeq: Int = 0
+)
+
+class CameraViewModel(application: Application) : AndroidViewModel(application) {
+    private val app = application as OpenFilmApp
+    private val engine = app.captureEngine
+    private val twoShotStore = app.twoShotStore
+    private val renderQueue = app.renderQueue
+    private val traceStore = app.traceStore
+    val darkroomEngine: DarkroomRenderEngine = app.darkroomEngine
+
+    private val stagingDir = File(application.filesDir, "negative_staging").apply { mkdirs() }
+
+    private val _uiState = MutableStateFlow(CameraUiState())
+    val uiState: StateFlow<CameraUiState> = _uiState.asStateFlow()
+
+    private val _savedGallery = MutableStateFlow<List<SavedMediaPhoto>>(emptyList())
+    val savedGallery: StateFlow<List<SavedMediaPhoto>> = _savedGallery.asStateFlow()
+
+    val engineState: StateFlow<CaptureEngineState> = engine.state
+    val capabilityReport: StateFlow<DeviceCapabilityReport?> = engine.capabilityReport
+    val pendingDraft: StateFlow<PendingTwoShotDraft?> = twoShotStore.pendingDraft
+    val filmRoll: StateFlow<List<FilmRollItem>> = renderQueue.filmRoll
+    val pendingQueueCount: StateFlow<Int> = renderQueue.pendingCount
+    val traces: StateFlow<List<CaptureTrace>> = traceStore.traces
+
+    private var initialized = false
+    private var timerJob: Job? = null
+    private var lensSwitchJob: Job? = null
+    private val pendingLensRole = AtomicReference<LensRole?>(null)
+    private var lastBackLensRole: LensRole = LensRole.MAIN_WIDE
+    private var lastRollUpdateMs: Long = 0L
+
+    init {
+        viewModelScope.launch {
+            renderQueue.pendingCount.collect { count ->
+                if (count == 0) refreshSavedRoll()
+            }
+        }
+    }
+
+    fun initializeCameraHardware() {
+        if (initialized) return
+        initialized = true
+        viewModelScope.launch {
+            engine.initialize()
+        }
+    }
+
+    fun refreshSavedRoll() {
+        viewModelScope.launch(Dispatchers.IO) {
+            val photos = queryOpenFilmMediaStore()
+            _savedGallery.value = photos
+        }
+    }
+
+    private fun queryOpenFilmMediaStore(): List<SavedMediaPhoto> = runCatching {
+        val list = mutableListOf<SavedMediaPhoto>()
+        val projection = arrayOf(
+            MediaStore.Images.Media._ID,
+            MediaStore.Images.Media.DISPLAY_NAME,
+            MediaStore.Images.Media.DATE_ADDED,
+            MediaStore.Images.Media.WIDTH,
+            MediaStore.Images.Media.HEIGHT
+        )
+        val selection = "${MediaStore.Images.Media.RELATIVE_PATH} LIKE ?"
+        val selectionArgs = arrayOf("%DCIM/OpenFilm%")
+        val sort = "${MediaStore.Images.Media.DATE_ADDED} DESC"
+        app.contentResolver.query(
+            MediaStore.Images.Media.EXTERNAL_CONTENT_URI,
+            projection,
+            selection,
+            selectionArgs,
+            sort
+        )?.use { cursor ->
+            val idCol = cursor.getColumnIndexOrThrow(MediaStore.Images.Media._ID)
+            val nameCol = cursor.getColumnIndexOrThrow(MediaStore.Images.Media.DISPLAY_NAME)
+            val dateCol = cursor.getColumnIndexOrThrow(MediaStore.Images.Media.DATE_ADDED)
+            val wCol = cursor.getColumnIndexOrThrow(MediaStore.Images.Media.WIDTH)
+            val hCol = cursor.getColumnIndexOrThrow(MediaStore.Images.Media.HEIGHT)
+            var count = 0
+            while (cursor.moveToNext() && count < 120) {
+                val id = cursor.getLong(idCol)
+                val name = cursor.getString(nameCol) ?: "OpenFilm"
+                if (name.endsWith(".dng", ignoreCase = true)) continue
+                val uri = ContentUris.withAppendedId(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, id)
+                list += SavedMediaPhoto(
+                    uri = uri,
+                    displayName = name,
+                    dateTakenMs = cursor.getLong(dateCol) * 1000L,
+                    width = cursor.getInt(wCol),
+                    height = cursor.getInt(hCol)
+                )
+                count++
+            }
+        }
+        list
+    }.getOrElse { emptyList() }
+
+    fun deleteSavedPhoto(uri: Uri) {
+        viewModelScope.launch(Dispatchers.IO) {
+            runCatching { app.contentResolver.delete(uri, null, null) }
+            val updated = queryOpenFilmMediaStore()
+            _savedGallery.value = updated
+        }
+    }
+
+    suspend fun saveDarkroomEditedBitmap(bitmap: Bitmap, filterTag: String): Uri? = withContext(Dispatchers.IO) {
+        val stamp = java.text.SimpleDateFormat("yyyyMMdd_HHmmss", java.util.Locale.US).format(java.util.Date())
+        val safeTag = filterTag.replace(Regex("[^A-Za-z0-9]"), "").ifEmpty { "Darkroom" }
+        val fileName = "OF_${safeTag}_${stamp}_${UUID.randomUUID().toString().take(4)}.jpg"
+        val values = ContentValues().apply {
+            put(MediaStore.Images.Media.DISPLAY_NAME, fileName)
+            put(MediaStore.Images.Media.MIME_TYPE, "image/jpeg")
+            put(MediaStore.Images.Media.RELATIVE_PATH, "${Environment.DIRECTORY_DCIM}/OpenFilm")
+            put(MediaStore.Images.Media.IS_PENDING, 1)
+        }
+        val resolver = app.contentResolver
+        val uri = resolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values) ?: return@withContext null
+        val ok = runCatching {
+            resolver.openOutputStream(uri)?.use { out ->
+                bitmap.compress(Bitmap.CompressFormat.JPEG, 95, out)
+            } ?: false
+        }.getOrDefault(false)
+        if (!ok) {
+            runCatching { resolver.delete(uri, null, null) }
+            return@withContext null
+        }
+        values.clear()
+        values.put(MediaStore.Images.Media.IS_PENDING, 0)
+        resolver.update(uri, values, null, null)
+        val updated = queryOpenFilmMediaStore()
+        _savedGallery.value = updated
+        uri
+    }
+
+    suspend fun importCustomCubeLut(uri: Uri): Pair<String, String>? = withContext(Dispatchers.IO) {
+        runCatching {
+            val lutDir = File(app.filesDir, "custom_luts").apply { mkdirs() }
+            val displayName = app.contentResolver.query(uri, arrayOf(android.provider.OpenableColumns.DISPLAY_NAME), null, null, null)?.use { c ->
+                if (c.moveToFirst()) c.getString(0) else null
+            } ?: "Custom.cube"
+            val cleanName = displayName.replace(Regex("[^A-Za-z0-9._-]"), "_")
+            val dest = File(lutDir, "${System.currentTimeMillis()}_$cleanName")
+            app.contentResolver.openInputStream(uri)?.use { ins ->
+                dest.outputStream().use { out -> ins.copyTo(out) }
+            } ?: return@withContext null
+            // Validate parse cleanly before returning
+            dest.inputStream().buffered().use { com.toruu7.openfilm.filmpack.CubeLutParser.parseCube(it, cleanName) }
+            dest.absolutePath to displayName.removeSuffix(".cube").removeSuffix(".CUBE")
+        }.getOrNull()
+    }
+
+    fun onPreviewSurfaceReady(surface: Surface) {
+        viewModelScope.launch {
+            if (!initialized) {
+                initialized = true
+                engine.initialize()
+            }
+            engine.attachPreviewSurface(surface)
+        }
+    }
+
+    fun onPreviewSurfaceDestroyed() {
+        viewModelScope.launch {
+            engine.detachPreviewSurface()
+        }
+    }
+
+    fun updateDeviceRotation(degrees: Int) {
+        val snapped = (((degrees + 45) / 90) * 90) % 360
+        if (_uiState.value.deviceRotationDegrees != snapped) {
+            _uiState.value = _uiState.value.copy(deviceRotationDegrees = snapped)
+        }
+    }
+
+    fun updateHorizonRoll(rawDeg: Float) {
+        if (!_uiState.value.showLevel) return
+        val now = System.currentTimeMillis()
+        if (now - lastRollUpdateMs < 40L) return
+        lastRollUpdateMs = now
+        val smoothed = _uiState.value.horizonRollDeg * 0.72f + rawDeg * 0.28f
+        _uiState.value = _uiState.value.copy(horizonRollDeg = smoothed)
+    }
+
+    fun selectCamera(profile: CameraProfile) {
+        val currentAcc = _uiState.value.accessories
+            .copy(timestampEnabled = profile.defaultTimestampEnabled)
+            .normalizedFor(profile)
+        _uiState.value = _uiState.value.copy(
+            selectedCamera = profile,
+            accessories = currentAcc,
+            statusBanner = "${profile.displayName} · ${profile.aspectRatio.label}"
+        )
+        // Pre-compile binary LUT cache in background so first shot with this camera renders fast
+        renderQueue.prewarmLook(BuiltInCameraCatalog.lookFor(profile))
+        clearBannerSoon()
+    }
+
+    fun switchLens(role: LensRole) {
+        val currentEffective = _uiState.value.requestedLensRole ?: engineState.value.activeLens?.role
+        if (currentEffective == role && engineState.value.isReady && pendingLensRole.get() == null) return
+        if (role != LensRole.FRONT) lastBackLensRole = role
+        // Optimistic instant pill update + bump sequence so OpticalViewfinder snapshots the live frame at t=0ms
+        _uiState.value = _uiState.value.copy(
+            requestedLensRole = role,
+            lensSwitchSeq = _uiState.value.lensSwitchSeq + 1
+        )
+        pendingLensRole.set(role)
+        if (lensSwitchJob?.isActive == true) return
+        lensSwitchJob = viewModelScope.launch {
+            while (true) {
+                val next = pendingLensRole.getAndSet(null) ?: break
+                engine.switchLens(next)
+            }
+            _uiState.value = _uiState.value.copy(requestedLensRole = null)
+        }
+    }
+
+    fun flipFrontRearCamera() {
+        val current = _uiState.value.requestedLensRole ?: engineState.value.activeLens?.role
+        val target = if (current == LensRole.FRONT) lastBackLensRole else LensRole.FRONT
+        if (engineState.value.availableLenses.any { it.role == target }) {
+            switchLens(target)
+        }
+    }
+
+    fun setDialMode(mode: DialMode) {
+        _uiState.value = _uiState.value.copy(activeDialMode = mode)
+    }
+
+    fun setEvBias(ev: Float) {
+        val snapped = (Math.round(ev * 10f) / 10f).coerceIn(-2.0f, 2.0f)
+        if (_uiState.value.evBias != snapped) {
+            _uiState.value = _uiState.value.copy(evBias = snapped)
+            engine.setExposureBias(snapped)
+        }
+    }
+
+    fun setWbKelvin(kelvin: Int?) {
+        val clamped = kelvin?.coerceIn(2600, 7800)
+        if (_uiState.value.wbKelvin != clamped) {
+            _uiState.value = _uiState.value.copy(wbKelvin = clamped)
+            engine.setWhiteBalanceKelvin(clamped)
+        }
+    }
+
+    fun toggleFlash() {
+        val next = !_uiState.value.flashEnabled
+        _uiState.value = _uiState.value.copy(flashEnabled = next)
+        engine.setFlashEnabled(next)
+    }
+
+    fun cycleSelfTimer() {
+        val next = when (_uiState.value.timerSeconds) {
+            0 -> 3
+            3 -> 10
+            else -> 0
+        }
+        _uiState.value = _uiState.value.copy(timerSeconds = next)
+    }
+
+    fun toggleGrid() {
+        _uiState.value = _uiState.value.copy(showGrid = !_uiState.value.showGrid)
+    }
+
+    fun toggleLevel() {
+        _uiState.value = _uiState.value.copy(showLevel = !_uiState.value.showLevel)
+    }
+
+    fun toggleOpticalWindow() {
+        _uiState.value = _uiState.value.copy(opticalWindowMode = !_uiState.value.opticalWindowMode)
+    }
+
+    fun toggleSaveDngOverride() {
+        val cur = _uiState.value.saveDngOverride ?: _uiState.value.selectedCamera.defaultSaveDng
+        _uiState.value = _uiState.value.copy(saveDngOverride = !cur)
+    }
+
+    fun triggerTapToFocus(normX: Float, normY: Float) {
+        engine.triggerTapToFocus(normX, normY)
+    }
+
+    // --- Optical Accessories & Liit Glow / Mist / Dust Filters ---
+    fun setMistMode(mode: MistMode) = updateAccessories {
+        it.copy(
+            mistMode = mode,
+            glowIntensity = if (mode == MistMode.NONE) 0f else if (it.mistMode == MistMode.NONE) mode.defaultIntensity else it.glowIntensity.coerceAtLeast(0.25f)
+        )
+    }
+    fun setGlowIntensity(v: Float) = updateAccessories { it.copy(glowIntensity = v.coerceIn(0f, 1f)) }
+    fun setHalationBoost(v: Float) = updateAccessories { it.copy(halationBoost = v.coerceIn(0f, 1.1f)) }
+    fun setDustIntensity(v: Float) = updateAccessories { it.copy(dustScratchesIntensity = v.coerceIn(0f, 1f)) }
+    fun resetAccessories() = updateAccessories {
+        AccessoryState(timestampEnabled = _uiState.value.selectedCamera.defaultTimestampEnabled)
+    }
+
+    fun setFisheye(mode: FisheyeMode) = updateAccessories { it.copy(fisheye = mode) }
+    fun togglePrism() = updateAccessories { it.copy(prismEnabled = !it.prismEnabled) }
+    fun cycleStar() = updateAccessories {
+        when {
+            !it.starEnabled -> it.copy(starEnabled = true, starRays = 4)
+            it.starRays == 4 -> it.copy(starEnabled = true, starRays = 6)
+            else -> it.copy(starEnabled = false, starRays = 4)
+        }
+    }
+    fun toggleNd() = updateAccessories { it.copy(ndEnabled = !it.ndEnabled) }
+    fun setFlashGel(color: FlashGelColor) {
+        val enableFlash = color != FlashGelColor.NONE
+        _uiState.value = _uiState.value.copy(flashEnabled = enableFlash || _uiState.value.flashEnabled)
+        engine.setFlashEnabled(_uiState.value.flashEnabled)
+        updateAccessories { it.copy(flashGel = color) }
+    }
+    fun toggleDoubleExposure() {
+        val profile = _uiState.value.selectedCamera
+        if (profile.shootingMode == ShootingMode.HALF_FRAME_DIPTYCH) {
+            showBanner("Double Exposure unavailable in Half-Frame mode")
+            return
+        }
+        updateAccessories { it.copy(doubleExposureEnabled = !it.doubleExposureEnabled) }
+        if (!_uiState.value.accessories.doubleExposureEnabled &&
+            twoShotStore.pendingDraft.value?.mode == TwoShotMode.DOUBLE_EXPOSURE
+        ) {
+            twoShotStore.discardPendingDraft()
+        }
+    }
+    fun cycleDoubleExposureBlend() = updateAccessories {
+        val next = when (it.doubleExposureBlend) {
+            DoubleExposureBlend.SCREEN -> DoubleExposureBlend.ADDITIVE
+            DoubleExposureBlend.ADDITIVE -> DoubleExposureBlend.LIGHTEN
+            DoubleExposureBlend.LIGHTEN -> DoubleExposureBlend.SCREEN
+        }
+        it.copy(doubleExposureBlend = next)
+    }
+    fun toggleLightLeak() = updateAccessories { it.copy(lightLeakEnabled = !it.lightLeakEnabled) }
+    fun toggleJitter() = updateAccessories { it.copy(jitterEnabled = !it.jitterEnabled) }
+    fun toggleTimestamp() = updateAccessories { it.copy(timestampEnabled = !it.timestampEnabled) }
+
+    fun discardPendingShotOne() {
+        twoShotStore.discardPendingDraft()
+        showBanner("First exposure cleared")
+    }
+
+    private fun updateAccessories(transform: (AccessoryState) -> AccessoryState) {
+        val profile = _uiState.value.selectedCamera
+        val next = transform(_uiState.value.accessories).normalizedFor(profile)
+        _uiState.value = _uiState.value.copy(accessories = next)
+    }
+
+    fun capturePhoto(onFrontFlashBrightness: (Boolean) -> Unit = {}) {
+        if (engineState.value.isCapturing) return
+        if (_uiState.value.timerCountdown > 0) {
+            // Cancel active countdown on second shutter press
+            timerJob?.cancel()
+            _uiState.value = _uiState.value.copy(timerCountdown = 0)
+            return
+        }
+        if (renderQueue.isQueueFull()) {
+            showBanner("Developing queue full — wait a moment")
+            return
+        }
+
+        val delaySec = _uiState.value.timerSeconds
+        if (delaySec > 0) {
+            timerJob = viewModelScope.launch {
+                for (sec in delaySec downTo 1) {
+                    _uiState.value = _uiState.value.copy(timerCountdown = sec)
+                    delay(1000)
+                }
+                _uiState.value = _uiState.value.copy(timerCountdown = 0)
+                executeImmediateCapture(onFrontFlashBrightness)
+            }
+        } else {
+            viewModelScope.launch {
+                executeImmediateCapture(onFrontFlashBrightness)
+            }
+        }
+    }
+
+    private suspend fun executeImmediateCapture(onFrontFlashBrightness: (Boolean) -> Unit) {
+        val ui = _uiState.value
+        val profile = ui.selectedCamera
+        val acc = ui.accessories.normalizedFor(profile)
+        val activeLens = engineState.value.activeLens
+        val isFrontScreenFlash = activeLens?.role == LensRole.FRONT &&
+            (ui.flashEnabled || acc.flashGel != FlashGelColor.NONE)
+
+        try {
+            if (isFrontScreenFlash) {
+                val fillHex = if (acc.flashGel != FlashGelColor.NONE) acc.flashGel.argbHex else 0xFFFFF6E8L
+                _uiState.value = _uiState.value.copy(frontScreenFlashColor = fillHex)
+                onFrontFlashBrightness(true)
+                delay(180)
+            }
+
+            _uiState.value = _uiState.value.copy(shutterFlashPulse = true)
+            val shotId = UUID.randomUUID().toString().replace("-", "").take(12)
+
+            val req = CaptureRequestSpec(
+                shotId = shotId,
+                cameraProfileId = profile.id,
+                evBias = 0f,
+                wbKelvin = ui.wbKelvin,
+                requestFlash = ui.flashEnabled && !isFrontScreenFlash,
+                flashGelColorRgb = acc.flashGel.takeIf { it != FlashGelColor.NONE }
+                    ?.let { floatArrayOf(it.r, it.g, it.b) },
+                ndStops = if (acc.ndEnabled) 1.5f else 0f,
+                preferBurstHdr = profile.preferBurstHdr,
+                saveOptionalDng = ui.saveDngOverride ?: profile.defaultSaveDng,
+                maxBurstFrames = minOf(profile.defaultBurstFrames, 4),
+                deviceRotationDegrees = ui.deviceRotationDegrees,
+                stagingDirPath = stagingDir.absolutePath,
+                onShutterReleased = {
+                    // Release shutter pulse & front flash immediately after sensor burst (~180-250ms),
+                    // before off-lock C++ HDR+ merge runs!
+                    _uiState.value = _uiState.value.copy(shutterFlashPulse = false)
+                    if (isFrontScreenFlash) {
+                        _uiState.value = _uiState.value.copy(frontScreenFlashColor = null)
+                        onFrontFlashBrightness(false)
+                    }
+                }
+            )
+
+            val captureResult = engine.captureStill(req)
+            _uiState.value = _uiState.value.copy(shutterFlashPulse = false)
+
+            val negative = captureResult.getOrElse { err ->
+                showBanner("Capture failed: ${err.message ?: "Camera error"}")
+                return
+            }
+
+            val twoShotMode = when {
+                profile.shootingMode == ShootingMode.HALF_FRAME_DIPTYCH -> TwoShotMode.HALF_FRAME_DIPTYCH
+                acc.doubleExposureEnabled -> TwoShotMode.DOUBLE_EXPOSURE
+                else -> null
+            }
+
+            if (twoShotMode != null) {
+                val existing = twoShotStore.pendingDraft.value
+                if (existing == null || existing.mode != twoShotMode) {
+                    twoShotStore.saveShotOne(
+                        PendingTwoShotDraft(
+                            mode = twoShotMode,
+                            cameraProfileId = profile.id,
+                            firstShot = negative,
+                            accessoriesSnapshot = acc
+                        )
+                    )
+                    showBanner(
+                        if (twoShotMode == TwoShotMode.HALF_FRAME_DIPTYCH) "Frame 1 of 2 saved"
+                        else "Exposure 1 of 2 saved"
+                    )
+                    return
+                } else {
+                    val consumed = twoShotStore.consumePendingDraft()!!
+                    val kind = if (twoShotMode == TwoShotMode.HALF_FRAME_DIPTYCH) {
+                        RenderJobKind.HALF_FRAME_DIPTYCH
+                    } else {
+                        RenderJobKind.DOUBLE_EXPOSURE
+                    }
+                    renderQueue.enqueue(
+                        RenderJob(
+                            jobId = shotId,
+                            kind = kind,
+                            cameraProfileId = profile.id,
+                            accessories = acc,
+                            primary = negative,
+                            secondary = consumed.firstShot
+                        )
+                    )
+                    return
+                }
+            }
+
+            renderQueue.enqueue(
+                RenderJob(
+                    jobId = shotId,
+                    kind = RenderJobKind.SINGLE_STILL,
+                    cameraProfileId = profile.id,
+                    accessories = acc,
+                    primary = negative
+                )
+            )
+        } finally {
+            if (isFrontScreenFlash) {
+                _uiState.value = _uiState.value.copy(frontScreenFlashColor = null)
+                onFrontFlashBrightness(false)
+            }
+            _uiState.value = _uiState.value.copy(shutterFlashPulse = false)
+        }
+    }
+
+    fun resetCircuitBreakers() {
+        engine.resetCircuitBreakers()
+        showBanner("Capture tiers reset")
+    }
+
+    fun exportDiagnosticsFile(): File {
+        val gpu = renderQueue.gpuCapabilities.value
+        val base = capabilityReport.value
+        val enriched = if (base != null && gpu != null) {
+            base.copy(
+                glesRenderer = gpu.renderer,
+                glesVersion = gpu.version,
+                supportsRgba16fFbo = gpu.supportsRgba16fFbo,
+                maxTextureSize = gpu.maxTextureSize
+            )
+        } else base
+        return traceStore.exportDiagnosticsFile(enriched)
+    }
+
+    private fun showBanner(message: String) {
+        _uiState.value = _uiState.value.copy(statusBanner = message)
+        clearBannerSoon()
+    }
+
+    private fun clearBannerSoon() {
+        viewModelScope.launch {
+            delay(2200)
+            _uiState.value = _uiState.value.copy(statusBanner = null)
+        }
+    }
+}

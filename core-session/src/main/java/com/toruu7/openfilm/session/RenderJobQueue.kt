@@ -1,0 +1,375 @@
+package com.toruu7.openfilm.session
+
+import android.content.ContentValues
+import android.content.Context
+import android.graphics.Bitmap
+import android.net.Uri
+import android.os.Build
+import android.os.Environment
+import android.os.SystemClock
+import android.provider.MediaStore
+import android.util.Log
+import androidx.exifinterface.media.ExifInterface
+import com.toruu7.openfilm.contract.CapturedNegative
+import com.toruu7.openfilm.engine.DiptychStitcher
+import com.toruu7.openfilm.engine.GlesFilmRenderer
+import com.toruu7.openfilm.engine.GpuCapabilityInfo
+import com.toruu7.openfilm.filmpack.AccessoryState
+import com.toruu7.openfilm.filmpack.BuiltInCameraCatalog
+import com.toruu7.openfilm.filmpack.CubeLutParser
+import com.toruu7.openfilm.filmpack.LookManifest
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.asCoroutineDispatcher
+import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.launch
+import kotlinx.serialization.Serializable
+import kotlinx.serialization.encodeToString
+import kotlinx.serialization.json.Json
+import java.io.File
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
+import java.util.concurrent.Executors
+
+@Serializable
+enum class RenderJobKind {
+    SINGLE_STILL,
+    DOUBLE_EXPOSURE,
+    HALF_FRAME_DIPTYCH
+}
+
+@Serializable
+data class RenderJob(
+    val jobId: String,
+    val kind: RenderJobKind,
+    val cameraProfileId: String,
+    val accessories: AccessoryState,
+    val primary: CapturedNegative,
+    val secondary: CapturedNegative? = null
+)
+
+data class FilmRollItem(
+    val jobId: String,
+    val cameraName: String,
+    val captureTierBadge: String,
+    val isDeveloping: Boolean,
+    val proxyPath: String?,
+    val savedUri: Uri?,
+    val timestampMs: Long,
+    val error: String? = null
+)
+
+/**
+ * Bounded disk-backed serial GPU render queue pinned strictly to a SINGLE dedicated OS thread
+ * so the headless EGL / OpenGL ES 3.2 context never migrates across coroutine worker threads.
+ */
+class RenderJobQueue(
+    private val context: Context,
+    private val traceStore: CaptureTraceStore
+) {
+    companion object {
+        private const val TAG = "OpenFilmQueue"
+        private const val MAX_QUEUED_JOBS = 8
+    }
+
+    private val json = Json { ignoreUnknownKeys = true }
+    private val queueDir = File(context.filesDir, "render_jobs").apply { mkdirs() }
+    private val lutCacheDir = File(context.cacheDir, "lut_bin_cache").apply { mkdirs() }
+
+    // CRITICAL: Single dedicated OS thread guarantees EGL context affinity across all renders!
+    private val glDispatcher = Executors.newSingleThreadExecutor { runnable ->
+        Thread(runnable, "OpenFilmGlesWorker").apply { priority = Thread.NORM_PRIORITY }
+    }.asCoroutineDispatcher()
+    private val glScope = CoroutineScope(SupervisorJob() + glDispatcher)
+    private val ioScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val jobChannel = Channel<RenderJob>(capacity = Channel.UNLIMITED)
+
+    private val _filmRoll = MutableStateFlow<List<FilmRollItem>>(emptyList())
+    val filmRoll: StateFlow<List<FilmRollItem>> = _filmRoll.asStateFlow()
+
+    private val _pendingCount = MutableStateFlow(0)
+    val pendingCount: StateFlow<Int> = _pendingCount.asStateFlow()
+
+    private val _gpuCapabilities = MutableStateFlow<GpuCapabilityInfo?>(null)
+    val gpuCapabilities: StateFlow<GpuCapabilityInfo?> = _gpuCapabilities.asStateFlow()
+
+    private var workerStarted = false
+
+    @Synchronized
+    fun startIfNeeded() {
+        if (workerStarted) return
+        workerStarted = true
+        recoverPersistedJobs()
+        glScope.launch {
+            val renderer = GlesFilmRenderer(context)
+            try {
+                _gpuCapabilities.value = runCatching { renderer.ensureInitialized() }.getOrNull()
+                // Pre-warm default camera's binary LUT cache off-path so shot 1 renders fast
+                prewarmLook(BuiltInCameraCatalog.lookFor(BuiltInCameraCatalog.cameras.first()))
+                for (job in jobChannel) {
+                    processJobSerially(renderer, job)
+                }
+            } finally {
+                renderer.close()
+            }
+        }
+    }
+
+    fun prewarmLook(look: LookManifest) {
+        ioScope.launch {
+            runCatching {
+                CubeLutParser.parseOrLoadCached(lutCacheDir, look.id) {
+                    context.assets.open(look.lutAssetPath)
+                }
+            }
+        }
+    }
+
+    fun isQueueFull(): Boolean = _pendingCount.value >= MAX_QUEUED_JOBS
+
+    fun enqueue(job: RenderJob): Boolean {
+        if (isQueueFull()) return false
+        startIfNeeded()
+        persistJobManifest(job)
+
+        val profile = BuiltInCameraCatalog.cameraById(job.cameraProfileId)
+        val proxyPath = job.primary.proxyThumbnailPath
+        val item = FilmRollItem(
+            jobId = job.jobId,
+            cameraName = profile.displayName,
+            captureTierBadge = job.primary.captureTier.displayBadge,
+            isDeveloping = true,
+            proxyPath = proxyPath,
+            savedUri = null,
+            timestampMs = job.primary.captureTimestampMs
+        )
+        _filmRoll.value = (listOf(item) + _filmRoll.value).take(60)
+        _pendingCount.value = _pendingCount.value + 1
+
+        FilmDevelopmentService.startForActiveQueue(context, _pendingCount.value)
+        jobChannel.trySend(job)
+        return true
+    }
+
+    private fun recoverPersistedJobs() {
+        val files = queueDir.listFiles { f -> f.extension == "json" }?.sortedBy { it.lastModified() }.orEmpty()
+        for (file in files) {
+            val job = runCatching { json.decodeFromString<RenderJob>(file.readText()) }.getOrNull()
+            if (job == null || !File(job.primary.bufferFilePath).exists()) {
+                file.delete()
+                continue
+            }
+            val profile = BuiltInCameraCatalog.cameraById(job.cameraProfileId)
+            _filmRoll.value = _filmRoll.value + FilmRollItem(
+                jobId = job.jobId,
+                cameraName = profile.displayName,
+                captureTierBadge = job.primary.captureTier.displayBadge,
+                isDeveloping = true,
+                proxyPath = job.primary.proxyThumbnailPath,
+                savedUri = null,
+                timestampMs = job.primary.captureTimestampMs
+            )
+            _pendingCount.value = _pendingCount.value + 1
+            jobChannel.trySend(job)
+        }
+    }
+
+    private fun processJobSerially(renderer: GlesFilmRenderer, job: RenderJob) {
+        val profile = BuiltInCameraCatalog.cameraById(job.cameraProfileId)
+        val look = BuiltInCameraCatalog.lookFor(profile)
+        var savedUri: Uri? = null
+        var errorMsg: String? = null
+        var filmMs = 0L
+        var encodeMs = 0L
+
+        try {
+            val finalBitmap: Bitmap = when (job.kind) {
+                RenderJobKind.SINGLE_STILL -> {
+                    val out = renderer.renderStill(job.primary, profile, look, job.accessories)
+                    filmMs = out.renderDurationMs
+                    out.bitmap
+                }
+                RenderJobKind.DOUBLE_EXPOSURE -> {
+                    val out = renderer.renderStill(
+                        primary = job.primary,
+                        profile = profile,
+                        look = look,
+                        accessories = job.accessories,
+                        secondExposure = job.secondary
+                    )
+                    filmMs = out.renderDurationMs
+                    out.bitmap
+                }
+                RenderJobKind.HALF_FRAME_DIPTYCH -> {
+                    val left = renderer.renderStill(job.secondary ?: job.primary, profile, look, job.accessories)
+                    val right = renderer.renderStill(job.primary, profile, look, job.accessories)
+                    filmMs = left.renderDurationMs + right.renderDurationMs
+                    val stitched = DiptychStitcher.stitchSideBySide(left.bitmap, right.bitmap)
+                    left.bitmap.recycle()
+                    right.bitmap.recycle()
+                    stitched
+                }
+            }
+
+            // Sanity verify: detect unexpected solid-black GPU render failure rather than saving garbage
+            if (isBitmapCompletelyBlack(finalBitmap)) {
+                finalBitmap.recycle()
+                throw IllegalStateException("GPU renderer produced a solid-black frame; aborted save")
+            }
+
+            val tEnc0 = SystemClock.elapsedRealtime()
+            savedUri = saveBitmapToMediaStore(finalBitmap, job, profile.displayName)
+            finalBitmap.recycle()
+
+            job.primary.optionalDngPath?.let { dngPath ->
+                val dngFile = File(dngPath)
+                if (dngFile.exists()) {
+                    saveDngToMediaStore(dngFile, job.jobId)
+                    dngFile.delete()
+                }
+            }
+            encodeMs = SystemClock.elapsedRealtime() - tEnc0
+        } catch (t: Throwable) {
+            Log.e(TAG, "Render job ${job.jobId} failed", t)
+            errorMsg = t.message ?: t::class.java.simpleName
+        } finally {
+            val finalTrace = job.primary.trace.copy(
+                filmRenderDurationMs = filmMs,
+                encodeDurationMs = encodeMs,
+                errorSummary = errorMsg
+            )
+            traceStore.record(finalTrace)
+
+            _filmRoll.value = _filmRoll.value.map { item ->
+                if (item.jobId == job.jobId) {
+                    item.copy(isDeveloping = false, savedUri = savedUri, error = errorMsg)
+                } else item
+            }
+
+            File(queueDir, "${job.jobId}.json").delete()
+            runCatching { File(job.primary.bufferFilePath).delete() }
+            job.secondary?.let { runCatching { File(it.bufferFilePath).delete() } }
+
+            val remaining = (_pendingCount.value - 1).coerceAtLeast(0)
+            _pendingCount.value = remaining
+            if (remaining == 0) {
+                FilmDevelopmentService.stopIfIdle(context)
+            } else {
+                FilmDevelopmentService.startForActiveQueue(context, remaining)
+            }
+        }
+    }
+
+    private fun isBitmapCompletelyBlack(bmp: Bitmap): Boolean {
+        val w = bmp.width
+        val h = bmp.height
+        if (w <= 0 || h <= 0) return true
+        var nonZero = 0
+        val stepX = maxOf(1, w / 12)
+        val stepY = maxOf(1, h / 12)
+        var y = stepY / 2
+        while (y < h) {
+            var x = stepX / 2
+            while (x < w) {
+                val px = bmp.getPixel(x, y)
+                val r = (px shr 16) and 0xFF
+                val g = (px shr 8) and 0xFF
+                val b = px and 0xFF
+                if (r > 2 || g > 2 || b > 2) nonZero++
+                x += stepX
+            }
+            y += stepY
+        }
+        return nonZero == 0
+    }
+
+    private fun saveBitmapToMediaStore(bitmap: Bitmap, job: RenderJob, cameraName: String): Uri {
+        val ts = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date(job.primary.captureTimestampMs))
+        val cleanCam = cameraName.replace(Regex("[^A-Za-z0-9]"), "")
+        val displayName = "OF_${cleanCam}_${ts}_${job.jobId.takeLast(4)}.jpg"
+
+        val values = ContentValues().apply {
+            put(MediaStore.Images.Media.DISPLAY_NAME, displayName)
+            put(MediaStore.Images.Media.MIME_TYPE, "image/jpeg")
+            put(MediaStore.Images.Media.RELATIVE_PATH, "${Environment.DIRECTORY_DCIM}/OpenFilm")
+            put(MediaStore.Images.Media.IS_PENDING, 1)
+        }
+
+        val resolver = context.contentResolver
+        val uri = resolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values)
+            ?: throw IllegalStateException("MediaStore insert returned null")
+
+        try {
+            val tmpJpg = File(context.cacheDir, "${job.jobId}_out.jpg")
+            tmpJpg.outputStream().buffered().use { out ->
+                bitmap.compress(Bitmap.CompressFormat.JPEG, 96, out)
+            }
+
+            runCatching {
+                val exif = ExifInterface(tmpJpg.absolutePath)
+                val exifDate = SimpleDateFormat("yyyy:MM:dd HH:mm:ss", Locale.US)
+                    .format(Date(job.primary.captureTimestampMs))
+                exif.setAttribute(ExifInterface.TAG_DATETIME_ORIGINAL, exifDate)
+                exif.setAttribute(ExifInterface.TAG_DATETIME, exifDate)
+                exif.setAttribute(ExifInterface.TAG_MAKE, Build.MANUFACTURER)
+                exif.setAttribute(ExifInterface.TAG_MODEL, Build.MODEL)
+                exif.setAttribute(ExifInterface.TAG_SOFTWARE, "OpenFilm 0.1.0 ($cameraName)")
+                exif.setAttribute(ExifInterface.TAG_ORIENTATION, ExifInterface.ORIENTATION_NORMAL.toString())
+                exif.setAttribute(ExifInterface.TAG_PHOTOGRAPHIC_SENSITIVITY, job.primary.iso.toString())
+                exif.setAttribute(
+                    ExifInterface.TAG_EXPOSURE_TIME,
+                    (job.primary.exposureTimeNs / 1_000_000_000.0).toString()
+                )
+                exif.setAttribute(
+                    ExifInterface.TAG_USER_COMMENT,
+                    "openfilm:v1 profile=${job.cameraProfileId} tier=${job.primary.captureTier.name} merged=${job.primary.mergedFrameCount}"
+                )
+                exif.saveAttributes()
+            }
+
+            resolver.openOutputStream(uri)?.use { os ->
+                tmpJpg.inputStream().use { ins -> ins.copyTo(os) }
+            } ?: throw IllegalStateException("Cannot open MediaStore output stream")
+            tmpJpg.delete()
+
+            val done = ContentValues().apply { put(MediaStore.Images.Media.IS_PENDING, 0) }
+            resolver.update(uri, done, null, null)
+            return uri
+        } catch (t: Throwable) {
+            runCatching { resolver.delete(uri, null, null) }
+            throw t
+        }
+    }
+
+    private fun saveDngToMediaStore(dngFile: File, jobId: String) {
+        runCatching {
+            val values = ContentValues().apply {
+                put(MediaStore.Images.Media.DISPLAY_NAME, "OF_RAW_${jobId}.dng")
+                put(MediaStore.Images.Media.MIME_TYPE, "image/x-adobe-dng")
+                put(MediaStore.Images.Media.RELATIVE_PATH, "${Environment.DIRECTORY_DCIM}/OpenFilm/RAW")
+                put(MediaStore.Images.Media.IS_PENDING, 1)
+            }
+            val resolver = context.contentResolver
+            val uri = resolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values) ?: return
+            resolver.openOutputStream(uri)?.use { os ->
+                dngFile.inputStream().use { it.copyTo(os) }
+            }
+            resolver.update(uri, ContentValues().apply { put(MediaStore.Images.Media.IS_PENDING, 0) }, null, null)
+        }.onFailure { Log.w(TAG, "DNG publish failed", it) }
+    }
+
+    private fun persistJobManifest(job: RenderJob) {
+        val file = File(queueDir, "${job.jobId}.json")
+        val tmp = File(queueDir, "${job.jobId}.json.tmp")
+        tmp.writeText(json.encodeToString(job))
+        if (!tmp.renameTo(file)) {
+            file.writeText(json.encodeToString(job))
+            tmp.delete()
+        }
+    }
+}
