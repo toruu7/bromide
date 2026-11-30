@@ -19,7 +19,9 @@ import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -42,6 +44,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -152,8 +155,9 @@ fun CameraScreen(
     val displayedLens = remember(displayedLensRole, engine.availableLenses, engine.activeLens) {
         engine.availableLenses.firstOrNull { it.role == displayedLensRole } ?: engine.activeLens
     }
-    val rearLenses = remember(engine.availableLenses) {
-        engine.availableLenses.filter { it.role != LensRole.FRONT }
+    val isFrontActive = displayedLensRole == LensRole.FRONT
+    val focalOptions = remember(engine.availableLenses, isFrontActive) {
+        viewModel.focalLengthOptions(engine.availableLenses, isFront = isFrontActive)
     }
     val hasFrontCamera = remember(engine.availableLenses) {
         engine.availableLenses.any { it.role == LensRole.FRONT }
@@ -169,13 +173,20 @@ fun CameraScreen(
     val saveDngActive = ui.saveDngOverride ?: ui.selectedCamera.defaultSaveDng
     val overlayActive = showFilmRoll || darkroomEditUri != null
 
+    // Release Camera2 while full-screen Film Roll / Darkroom overlays are open to unlock true 120 Hz & save battery
+    LaunchedEffect(overlayActive) {
+        viewModel.setCameraPausedForOverlay(overlayActive)
+    }
+
     val evModified = abs(ui.evBias) > 0.05f
     val wbModified = ui.wbKelvin != null
     val evText = if (!evModified) "0" else {
         val rounded = if (abs(ui.evBias - ui.evBias.toInt()) < 0.05f) "${ui.evBias.toInt()}" else "%.1f".format(ui.evBias)
         if (ui.evBias > 0) "+$rounded" else rounded
     }
-    val focalMm = displayedLens?.equivalentFocalLengthMm ?: 24
+    val physicalFocalMm = displayedLens?.equivalentFocalLengthMm ?: 24
+    val focalMm = ui.targetFocalMm ?: physicalFocalMm
+    val liveDigitalCropFactor = (focalMm.toFloat() / physicalFocalMm.coerceAtLeast(1).toFloat()).coerceIn(1.0f, 5.0f)
 
     Box(
         modifier = Modifier
@@ -203,6 +214,7 @@ fun CameraScreen(
                     isCameraReady = engine.isReady,
                     lensSwitchSeq = ui.lensSwitchSeq,
                     targetFocalMm = focalMm,
+                    digitalCropFactor = liveDigitalCropFactor,
                     showGrid = ui.showGrid,
                     showLevel = ui.showLevel,
                     horizonRollDeg = ui.horizonRollDeg,
@@ -213,6 +225,7 @@ fun CameraScreen(
                     onSurfaceReady = viewModel::onPreviewSurfaceReady,
                     onSurfaceDestroyed = viewModel::onPreviewSurfaceDestroyed,
                     onTapFocus = viewModel::triggerTapToFocus,
+                    onPinchZoom = viewModel::onPinchFocalScale,
                     modifier = Modifier.fillMaxSize()
                 )
 
@@ -474,28 +487,36 @@ fun CameraScreen(
                                 )
                             }
 
-                            // Center focal-length circle (tap to toggle physical 0.6x / 1x / 3x lens circles!)
-                            if (displayedLensRole != LensRole.FRONT && rearLenses.size > 1) {
+                            // Center focal-length circle (available on EVERY camera — rear & front! Shows exact mm e.g. 24, 35, 50, 85, 105)
+                            if (focalOptions.isNotEmpty()) {
                                 val lensOpen = stripMode == UtilityStripMode.LENSES
+                                val isDigitalCropped = liveDigitalCropFactor > 1.02f
+                                val pillBg = when {
+                                    lensOpen -> Color(0xEBF5F5F7)
+                                    isDigitalCropped -> OpenFilmColors.MeterAmber
+                                    else -> Color(0x88141416)
+                                }
+                                val pillFg = if (lensOpen || isDigitalCropped) OpenFilmColors.PureBlack else OpenFilmColors.Ivory
                                 Box(
                                     modifier = Modifier
-                                        .size(36.dp)
+                                        .height(36.dp)
                                         .clip(CircleShape)
-                                        .background(if (lensOpen) Color(0xEBF5F5F7) else Color(0x88141416))
+                                        .background(pillBg)
                                         .semantics {
-                                            contentDescription = "Switch Physical Lens"
+                                            contentDescription = "Focal Length Zoom"
                                             role = Role.Button
                                         }
                                         .appleClickable(pressedScale = 0.90f) {
                                             haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                                             stripMode = if (lensOpen) UtilityStripMode.TOOLS else UtilityStripMode.LENSES
-                                        },
+                                        }
+                                        .padding(horizontal = 11.dp),
                                     contentAlignment = Alignment.Center
                                 ) {
                                     Text(
-                                        text = "$focalMm",
+                                        text = "${focalMm}mm",
                                         style = MaterialTheme.typography.labelMedium,
-                                        color = if (lensOpen) OpenFilmColors.PureBlack else OpenFilmColors.Ivory
+                                        color = pillFg
                                     )
                                 }
                             }
@@ -672,15 +693,23 @@ fun CameraScreen(
                             }
 
                             UtilityStripMode.LENSES -> {
-                                // Dazz Cam Ref 3 circular physical focal-length selector (0.6x / 1x / 3x — real physical sensors!)
+                                // Leica / Dazz focal-length prime selector (physical 0.6x/1x/3x sensors + crisp 28/35/50/85/105/135mm frame-line crops!)
                                 Row(
-                                    horizontalArrangement = Arrangement.spacedBy(18.dp),
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .horizontalScroll(rememberScrollState())
+                                        .padding(horizontal = 18.dp),
+                                    horizontalArrangement = Arrangement.spacedBy(12.dp, Alignment.CenterHorizontally),
                                     verticalAlignment = Alignment.CenterVertically
                                 ) {
-                                    rearLenses.forEach { lens ->
-                                        val active = displayedLensRole == lens.role
+                                    focalOptions.forEach { opt ->
+                                        val active = abs(focalMm - opt.focalMm) <= 2
                                         val bg by animateColorAsState(
-                                            targetValue = if (active) OpenFilmColors.Ivory else OpenFilmColors.DeckSurface,
+                                            targetValue = when {
+                                                active && !opt.isNativeOptical -> OpenFilmColors.MeterAmber
+                                                active -> OpenFilmColors.Ivory
+                                                else -> OpenFilmColors.DeckSurface
+                                            },
                                             label = "lensCircleBg"
                                         )
                                         val fg by animateColorAsState(
@@ -691,8 +720,7 @@ fun CameraScreen(
                                             horizontalAlignment = Alignment.CenterHorizontally,
                                             modifier = Modifier.appleClickable(pressedScale = 0.90f) {
                                                 haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                                viewModel.switchLens(lens.role)
-                                                stripMode = UtilityStripMode.TOOLS
+                                                viewModel.selectFocalLengthMm(opt.focalMm)
                                             }
                                         ) {
                                             Box(
@@ -703,14 +731,14 @@ fun CameraScreen(
                                                 contentAlignment = Alignment.Center
                                             ) {
                                                 Text(
-                                                    text = "${lens.equivalentFocalLengthMm}",
+                                                    text = "${opt.focalMm}",
                                                     style = MaterialTheme.typography.labelLarge,
                                                     color = fg
                                                 )
                                             }
                                             Spacer(Modifier.height(2.dp))
                                             Text(
-                                                text = lens.role.label,
+                                                text = opt.subLabel,
                                                 style = MaterialTheme.typography.labelSmall,
                                                 color = if (active) OpenFilmColors.Ivory else OpenFilmColors.DimMarking
                                             )

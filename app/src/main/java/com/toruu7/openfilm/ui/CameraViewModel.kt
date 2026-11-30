@@ -61,6 +61,17 @@ data class SavedMediaPhoto(
     val height: Int
 )
 
+data class FocalLengthOption(
+    val focalMm: Int,
+    val physicalRole: LensRole,
+    val physicalFocalMm: Int,
+    val isNativeOptical: Boolean,
+    val subLabel: String
+) {
+    val cropFactor: Float
+        get() = (focalMm.toFloat() / physicalFocalMm.coerceAtLeast(1).toFloat()).coerceIn(1.0f, 5.0f)
+}
+
 data class CameraUiState(
     val selectedCamera: CameraProfile = BuiltInCameraCatalog.cameraById("solaris_35"),
     val accessories: AccessoryState = AccessoryState(timestampEnabled = true),
@@ -81,6 +92,7 @@ data class CameraUiState(
     val statusBanner: String? = null,
     val deviceRotationDegrees: Int = 0,
     val requestedLensRole: LensRole? = null,
+    val targetFocalMm: Int? = null,     // Exact desired 35mm-equivalent focal length (e.g. 24, 35, 50, 85, 105)
     val lensSwitchSeq: Int = 0
 )
 
@@ -134,6 +146,7 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
         private const val KEY_OPTICAL_WINDOW = "optical_window_mode"
         private const val KEY_SAVE_DNG = "save_dng_override"
         private const val KEY_LENS_ROLE = "lens_role"
+        private const val KEY_TARGET_FOCAL_MM = "target_focal_mm"
     }
 
     private fun loadPersistedUiState(): CameraUiState {
@@ -159,6 +172,8 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
             1 -> true
             else -> null
         }
+        val savedFocalRaw = prefs.getInt(KEY_TARGET_FOCAL_MM, -1)
+        val savedFocal = if (savedFocalRaw in 10..240) savedFocalRaw else null
         return CameraUiState(
             selectedCamera = profile,
             accessories = acc,
@@ -169,7 +184,8 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
             showGrid = grid,
             showLevel = level,
             opticalWindowMode = optWin,
-            saveDngOverride = dngOverride
+            saveDngOverride = dngOverride,
+            targetFocalMm = savedFocal
         )
     }
 
@@ -194,6 +210,7 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
                     null -> -1
                 }
             )
+            putInt(KEY_TARGET_FOCAL_MM, state.targetFocalMm ?: -1)
             savedLensRole?.let { putString(KEY_LENS_ROLE, it.name) }
             apply()
         }
@@ -201,6 +218,7 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
 
     init {
         val restored = _uiState.value
+        engine.setPreferredInitialLensRole(savedLensRole)
         engine.setExposureBias(restored.evBias)
         engine.setWhiteBalanceKelvin(restored.wbKelvin)
         engine.setFlashEnabled(restored.flashEnabled)
@@ -217,12 +235,6 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
         initialized = true
         viewModelScope.launch {
             engine.initialize()
-            val desiredLens = savedLensRole
-            if (desiredLens != null && desiredLens != engineState.value.activeLens?.role &&
-                engineState.value.availableLenses.any { it.role == desiredLens }
-            ) {
-                engine.switchLens(desiredLens)
-            }
         }
     }
 
@@ -376,18 +388,30 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
                 engine.initialize()
             }
             engine.attachPreviewSurface(surface)
-            val desiredLens = savedLensRole
-            if (desiredLens != null && desiredLens != engineState.value.activeLens?.role &&
-                engineState.value.availableLenses.any { it.role == desiredLens }
-            ) {
-                engine.switchLens(desiredLens)
-            }
         }
     }
 
     fun onPreviewSurfaceDestroyed() {
         viewModelScope.launch {
             engine.detachPreviewSurface()
+        }
+    }
+
+    fun setCameraPausedForOverlay(paused: Boolean) {
+        viewModelScope.launch {
+            engine.setPreviewPaused(paused)
+        }
+    }
+
+    fun onActivityResumed() {
+        viewModelScope.launch {
+            engine.setLifecyclePaused(false)
+        }
+    }
+
+    fun onActivityPaused() {
+        viewModelScope.launch {
+            engine.setLifecyclePaused(true)
         }
     }
 
@@ -427,22 +451,161 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     fun switchLens(role: LensRole) {
+        val targetDesc = engineState.value.availableLenses.firstOrNull { it.role == role }
+        val nativeMm = targetDesc?.equivalentFocalLengthMm
+        switchLensInternal(role = role, desiredFocalMm = nativeMm)
+    }
+
+    /**
+     * Selects ANY equivalent focal length in mm (e.g. 14, 24, 28, 35, 50, 69, 85, 105, 135).
+     * Automatically binds the highest-focal physical sensor <= targetMm (zero digital blur!),
+     * and applies a pure Leica/Dazz rangefinder frame-line crop for any focal length above that sensor!
+     */
+    fun selectFocalLengthMm(desiredMm: Int) {
+        val lenses = engineState.value.availableLenses
+        if (lenses.isEmpty()) return
+        val currentRole = _uiState.value.requestedLensRole ?: engineState.value.activeLens?.role
+        val isFront = currentRole == LensRole.FRONT
+        val pool = if (isFront) {
+            lenses.filter { it.role == LensRole.FRONT }
+        } else {
+            lenses.filter { it.role != LensRole.FRONT }
+        }.sortedBy { it.equivalentFocalLengthMm }
+        if (pool.isEmpty()) return
+
+        val minMm = pool.first().equivalentFocalLengthMm
+        val maxOpticalMm = pool.last().equivalentFocalLengthMm
+        val maxDigitalMm = if (isFront) (minMm * 2.2f).toInt().coerceAtLeast(50) else maxOf(135, (maxOpticalMm * 2.1f).toInt())
+        val clampedMm = desiredMm.coerceIn(minMm, maxDigitalMm)
+
+        // Pick the closest physical lens whose native focal length is <= clampedMm (with 2mm tolerance for e.g. 70 vs 69)
+        val bestPhysical = pool.lastOrNull { it.equivalentFocalLengthMm <= clampedMm + 2 } ?: pool.first()
+        val snappedMm = if (kotlin.math.abs(clampedMm - bestPhysical.equivalentFocalLengthMm) <= 2) {
+            bestPhysical.equivalentFocalLengthMm
+        } else {
+            clampedMm
+        }
+        val cropFactor = (snappedMm.toFloat() / bestPhysical.equivalentFocalLengthMm.coerceAtLeast(1).toFloat())
+            .coerceIn(1.0f, 5.0f)
+
+        val updatedAcc = _uiState.value.accessories.copy(digitalCropFactor = cropFactor)
+        val nextUi = _uiState.value.copy(
+            targetFocalMm = snappedMm,
+            accessories = updatedAcc
+        )
+        _uiState.value = nextUi
+        persistSettings(nextUi)
+
+        if (bestPhysical.role != currentRole) {
+            switchLensInternal(role = bestPhysical.role, desiredFocalMm = snappedMm)
+        }
+    }
+
+    /**
+     * Smooth pinch-to-zoom handler operating in real 35mm-equivalent focal length (mm).
+     * Crosses smoothly across physical optical lenses and draws digital bright-line crops in between!
+     */
+    fun onPinchFocalScale(scaleDelta: Float) {
+        if (!scaleDelta.isFinite() || scaleDelta <= 0f) return
+        val lenses = engineState.value.availableLenses
+        if (lenses.isEmpty()) return
+        val currentRole = _uiState.value.requestedLensRole ?: engineState.value.activeLens?.role
+        val activeDesc = lenses.firstOrNull { it.role == currentRole } ?: engineState.value.activeLens ?: return
+        val currentMm = (_uiState.value.targetFocalMm ?: activeDesc.equivalentFocalLengthMm).toFloat()
+        val nextMm = (currentMm * scaleDelta).let { kotlin.math.round(it).toInt() }
+        if (nextMm != currentMm.toInt()) {
+            selectFocalLengthMm(nextMm)
+        }
+    }
+
+    /**
+     * Builds the clean ordered prime focal-length stops for the active camera facing (Rear or Front),
+     * combining real physical optical lenses (0.6x / 1x / 3x) with classic 35mm film prime crops (28, 35, 50, 85, 105, 135).
+     */
+    fun focalLengthOptions(
+        availableLenses: List<com.toruu7.openfilm.contract.LensDescriptor>,
+        isFront: Boolean
+    ): List<FocalLengthOption> {
+        val pool = if (isFront) {
+            availableLenses.filter { it.role == LensRole.FRONT }
+        } else {
+            availableLenses.filter { it.role != LensRole.FRONT }
+        }.sortedBy { it.equivalentFocalLengthMm }
+        if (pool.isEmpty()) return emptyList()
+
+        val minMm = pool.first().equivalentFocalLengthMm
+        val maxOpticalMm = pool.last().equivalentFocalLengthMm
+        val classicPrimes = if (isFront) {
+            listOf(28, 35, 50)
+        } else {
+            listOf(28, 35, 50, 85, 105, 135)
+        }
+
+        val options = mutableListOf<FocalLengthOption>()
+        // 1. Add all real physical optical lenses
+        for (lens in pool) {
+            options += FocalLengthOption(
+                focalMm = lens.equivalentFocalLengthMm,
+                physicalRole = lens.role,
+                physicalFocalMm = lens.equivalentFocalLengthMm,
+                isNativeOptical = true,
+                subLabel = if (isFront) "1x" else lens.role.label
+            )
+        }
+        // 2. Add classic prime digital frame-line crops (skip if within 3mm of a real optical lens)
+        val maxAllowed = if (isFront) (minMm * 2.2f).toInt().coerceAtLeast(50) else maxOf(135, (maxOpticalMm * 2.1f).toInt())
+        for (prime in classicPrimes) {
+            if (prime < minMm + 3 || prime > maxAllowed) continue
+            if (pool.any { kotlin.math.abs(it.equivalentFocalLengthMm - prime) <= 3 }) continue
+            val hostLens = pool.lastOrNull { it.equivalentFocalLengthMm < prime } ?: pool.first()
+            options += FocalLengthOption(
+                focalMm = prime,
+                physicalRole = hostLens.role,
+                physicalFocalMm = hostLens.equivalentFocalLengthMm,
+                isNativeOptical = false,
+                subLabel = "mm"
+            )
+        }
+        return options.sortedBy { it.focalMm }
+    }
+
+    private fun switchLensInternal(role: LensRole, desiredFocalMm: Int?) {
         val currentEffective = _uiState.value.requestedLensRole ?: engineState.value.activeLens?.role
-        if (currentEffective == role && engineState.value.isReady && pendingLensRole.get() == null) return
+        val targetDesc = engineState.value.availableLenses.firstOrNull { it.role == role }
+        val resolvedFocal = desiredFocalMm ?: targetDesc?.equivalentFocalLengthMm
+        val hostFocal = targetDesc?.equivalentFocalLengthMm ?: resolvedFocal ?: 24
+        val cropFactor = if (resolvedFocal != null) {
+            (resolvedFocal.toFloat() / hostFocal.coerceAtLeast(1).toFloat()).coerceIn(1.0f, 5.0f)
+        } else 1.0f
+
         if (role != LensRole.FRONT) lastBackLensRole = role
         savedLensRole = role
-        persistSettings()
+
+        if (currentEffective == role && engineState.value.isReady && pendingLensRole.get() == null) {
+            val next = _uiState.value.copy(
+                targetFocalMm = resolvedFocal,
+                accessories = _uiState.value.accessories.copy(digitalCropFactor = cropFactor)
+            )
+            _uiState.value = next
+            persistSettings(next)
+            return
+        }
+
         // Optimistic instant pill update + bump sequence so OpticalViewfinder snapshots the live frame at t=0ms
-        _uiState.value = _uiState.value.copy(
+        val next = _uiState.value.copy(
             requestedLensRole = role,
+            targetFocalMm = resolvedFocal,
+            accessories = _uiState.value.accessories.copy(digitalCropFactor = cropFactor),
             lensSwitchSeq = _uiState.value.lensSwitchSeq + 1
         )
+        _uiState.value = next
+        persistSettings(next)
         pendingLensRole.set(role)
         if (lensSwitchJob?.isActive == true) return
         lensSwitchJob = viewModelScope.launch {
             while (true) {
-                val next = pendingLensRole.getAndSet(null) ?: break
-                engine.switchLens(next)
+                val nextRole = pendingLensRole.getAndSet(null) ?: break
+                engine.switchLens(nextRole)
             }
             _uiState.value = _uiState.value.copy(requestedLensRole = null)
         }
@@ -451,8 +614,9 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
     fun flipFrontRearCamera() {
         val current = _uiState.value.requestedLensRole ?: engineState.value.activeLens?.role
         val target = if (current == LensRole.FRONT) lastBackLensRole else LensRole.FRONT
-        if (engineState.value.availableLenses.any { it.role == target }) {
-            switchLens(target)
+        val targetDesc = engineState.value.availableLenses.firstOrNull { it.role == target }
+        if (targetDesc != null) {
+            switchLensInternal(role = target, desiredFocalMm = targetDesc.equivalentFocalLengthMm)
         }
     }
 
@@ -541,7 +705,8 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
     fun resetAccessories() = updateAccessories { cur ->
         AccessoryState(
             timestampEnabled = if (userExplicitTimestamp) cur.timestampEnabled else _uiState.value.selectedCamera.defaultTimestampEnabled,
-            borderEnabled = cur.borderEnabled
+            borderEnabled = cur.borderEnabled,
+            digitalCropFactor = cur.digitalCropFactor
         )
     }
 
@@ -636,8 +801,12 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
     private suspend fun executeImmediateCapture(onFrontFlashBrightness: (Boolean) -> Unit) {
         val ui = _uiState.value
         val profile = ui.selectedCamera
-        val acc = ui.accessories.normalizedFor(profile)
         val activeLens = engineState.value.activeLens
+        val physFocalMm = activeLens?.equivalentFocalLengthMm ?: 24
+        val liveCrop = ui.targetFocalMm?.let {
+            (it.toFloat() / physFocalMm.coerceAtLeast(1).toFloat()).coerceIn(1.0f, 5.0f)
+        } ?: 1.0f
+        val acc = ui.accessories.copy(digitalCropFactor = liveCrop).normalizedFor(profile)
         val isFrontScreenFlash = activeLens?.role == LensRole.FRONT &&
             (ui.flashEnabled || acc.flashGel != FlashGelColor.NONE)
 

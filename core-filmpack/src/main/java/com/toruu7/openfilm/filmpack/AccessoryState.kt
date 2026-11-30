@@ -66,6 +66,8 @@ data class AccessoryState(
     val timestampEnabled: Boolean = false,
     // Polaroid / 135 filmstrip border toggle for instant & sprocket cameras (default ON)
     val borderEnabled: Boolean = true,
+    // Leica/Dazz rangefinder digital frame-line crop factor (1.0 = full optical sensor, e.g. 35/24 = 1.46x crop)
+    val digitalCropFactor: Float = 1.0f,
     // Liit-grade in-camera optical diffusion, halation & analog dust
     val mistMode: MistMode = MistMode.NONE,
     val glowIntensity: Float = 0.58f,

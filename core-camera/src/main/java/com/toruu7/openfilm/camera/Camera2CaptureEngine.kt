@@ -46,6 +46,7 @@ import com.toruu7.openfilm.contract.LensRole
 import com.toruu7.openfilm.contract.PixelBufferFormat
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -89,16 +90,16 @@ class Camera2CaptureEngine(
     private val _capabilityReport = MutableStateFlow<DeviceCapabilityReport?>(null)
     override val capabilityReport: StateFlow<DeviceCapabilityReport?> = _capabilityReport.asStateFlow()
 
-    private var cameraDevice: CameraDevice? = null
-    private var openCameraId: String? = null
-    private var openPhysicalCameraId: String? = null
-    private var captureSession: CameraCaptureSession? = null
-    private var rawImageReader: ImageReader? = null
-    private var yuvImageReader: ImageReader? = null
-    private var activeCharacteristics: CameraCharacteristics? = null
-    private var logicalCharacteristics: CameraCharacteristics? = null
+    @Volatile private var cameraDevice: CameraDevice? = null
+    @Volatile private var openCameraId: String? = null
+    @Volatile private var openPhysicalCameraId: String? = null
+    @Volatile private var captureSession: CameraCaptureSession? = null
+    @Volatile private var rawImageReader: ImageReader? = null
+    @Volatile private var yuvImageReader: ImageReader? = null
+    @Volatile private var activeCharacteristics: CameraCharacteristics? = null
+    @Volatile private var logicalCharacteristics: CameraCharacteristics? = null
     private val characteristicsCache = java.util.concurrent.ConcurrentHashMap<String, CameraCharacteristics>()
-    private var previewSurface: Surface? = null
+    @Volatile private var previewSurface: Surface? = null
 
     private fun cachedCharacteristics(id: String): CameraCharacteristics? =
         characteristicsCache[id] ?: runCatching { cameraManager.getCameraCharacteristics(id) }.getOrNull()?.also {
@@ -111,41 +112,110 @@ class Camera2CaptureEngine(
     @Volatile private var lastPreviewIso: Int = 100
     @Volatile private var lastPreviewExposureNs: Long = 10_000_000L
 
-    private var activeLens: LensDescriptor? = null
+    @Volatile private var activeLens: LensDescriptor? = null
+    @Volatile private var preferredInitialLensRole: LensRole? = null
     private var activeTier: CaptureTier = CaptureTier.OEM_YUV
     private var activeFallbackReason: FallbackReason = FallbackReason.NONE
+    private val recoveryScope = kotlinx.coroutines.CoroutineScope(
+        kotlinx.coroutines.SupervisorJob() + Dispatchers.Default
+    )
+    @Volatile private var recoveryJob: kotlinx.coroutines.Job? = null
+
+    fun setPreferredInitialLensRole(role: LensRole?) {
+        preferredInitialLensRole = role
+    }
 
     override suspend fun initialize(): DeviceCapabilityReport = withContext(Dispatchers.Default) {
         NativeHdrPlusBridge.ensureLoaded()
         val report = HardwareCapabilityProbe.probe(context, appVersion)
         _capabilityReport.value = report
-        val defaultLens = report.lenses.firstOrNull { it.role == LensRole.MAIN_WIDE }
+        val defaultLens = preferredInitialLensRole?.let { pref -> report.lenses.firstOrNull { it.role == pref } }
+            ?: report.lenses.firstOrNull { it.role == LensRole.MAIN_WIDE }
             ?: report.lenses.firstOrNull()
         _state.value = _state.value.copy(
             availableLenses = report.lenses,
             activeLens = defaultLens
         )
-        if (defaultLens != null && previewSurface != null) {
-            openLensInternal(defaultLens)
+        if (defaultLens != null && previewSurface?.isValid == true && !isPaused) {
+            openLensWithRetry(defaultLens)
         }
         report
     }
 
+    @Volatile private var previewPausedForOverlay: Boolean = false
+    @Volatile private var pausedForLifecycle: Boolean = false
+
+    private val isPaused: Boolean
+        get() = previewPausedForOverlay || pausedForLifecycle
+
     suspend fun attachPreviewSurface(surface: Surface) {
         previewSurface = surface
+        if (isPaused) return
         val targetLens = activeLens
             ?: _state.value.activeLens
             ?: _capabilityReport.value?.lenses?.firstOrNull { it.role == LensRole.MAIN_WIDE }
             ?: _capabilityReport.value?.lenses?.firstOrNull()
         if (targetLens != null) {
-            openLensInternal(targetLens)
+            openLensWithRetry(targetLens)
         }
     }
 
     suspend fun detachPreviewSurface() = sessionMutex.withLock {
         previewSurface = null
         closeCameraLocked()
-        _state.value = _state.value.copy(isReady = false)
+        _state.value = _state.value.copy(isReady = false, isCapturing = false)
+    }
+
+    /**
+     * Releases the active Camera2 hardware session while full-screen overlays (Film Roll / Darkroom)
+     * are open so OEMs (e.g. Samsung One UI) immediately unlock 120 Hz display rendering and stop
+     * sensor power/heat draw, then resumes seamlessly on the saved surface upon returning.
+     */
+    suspend fun setPreviewPaused(paused: Boolean) {
+        if (previewPausedForOverlay == paused && (!paused || cameraDevice == null)) return
+        previewPausedForOverlay = paused
+        reconcileCameraPauseState()
+    }
+
+    /**
+     * Releases Camera2 cleanly on Activity.onPause (preventing Android CameraService from blocking
+     * or evicting a backgrounded handle with ERROR_CAMERA_DISABLED) and re-opens smoothly onResume.
+     */
+    suspend fun setLifecyclePaused(paused: Boolean) {
+        pausedForLifecycle = paused
+        reconcileCameraPauseState()
+    }
+
+    private suspend fun reconcileCameraPauseState() {
+        if (isPaused) {
+            sessionMutex.withLock {
+                closeCameraLocked()
+                _state.value = _state.value.copy(isReady = false, isCapturing = false)
+            }
+        } else {
+            val surface = previewSurface?.takeIf { it.isValid } ?: return
+            val targetLens = activeLens
+                ?: _state.value.activeLens
+                ?: _capabilityReport.value?.lenses?.firstOrNull { it.role == LensRole.MAIN_WIDE }
+                ?: _capabilityReport.value?.lenses?.firstOrNull()
+                ?: return
+            openLensWithRetry(targetLens)
+        }
+    }
+
+    /**
+     * Opens the lens with automatic short retries (handles brief ERROR_CAMERA_IN_USE / ERROR_CAMERA_DISABLED
+     * windows right after screen unlock or switching back from another camera app).
+     */
+    private suspend fun openLensWithRetry(lens: LensDescriptor) {
+        for (attempt in 0 until 4) {
+            if (isPaused) return
+            openLensInternal(lens)
+            if (_state.value.isReady && cameraDevice != null && captureSession != null) return
+            if (attempt < 3) {
+                kotlinx.coroutines.delay(240L * (attempt + 1))
+            }
+        }
     }
 
     override suspend fun switchLens(role: LensRole) {
@@ -221,6 +291,11 @@ class Camera2CaptureEngine(
         if (physicalCameraId != null) "$cameraId:$physicalCameraId" else cameraId
 
     private suspend fun openLensInternal(lens: LensDescriptor) = sessionMutex.withLock {
+        if (isPaused) {
+            activeLens = lens
+            _state.value = _state.value.copy(activeLens = lens, isReady = false)
+            return
+        }
         val surface = previewSurface?.takeIf { it.isValid } ?: run {
             activeLens = lens
             _state.value = _state.value.copy(activeLens = lens, isReady = false)
@@ -229,7 +304,7 @@ class Camera2CaptureEngine(
 
         val (resolvedTier, reason) = circuitBreaker.resolveTier(lens.tierKey(), lens.defaultCaptureTier)
 
-        // FAST PATH 1: Already on this exact cameraId + physicalCameraId with valid reader
+        // FAST PATH 1: Already on this exact cameraId + physicalCameraId with valid reader & live session
         val needsRaw = resolvedTier == CaptureTier.HDR_PLUS_RAW || resolvedTier == CaptureTier.SINGLE_RAW
         val hasNeededReader = if (needsRaw) rawImageReader != null else yuvImageReader != null
         if (cameraDevice != null && captureSession != null &&
@@ -238,15 +313,19 @@ class Camera2CaptureEngine(
             activeLens = lens
             activeTier = resolvedTier
             activeFallbackReason = reason
-            updateRepeatingPreview()
-            _state.value = _state.value.copy(
-                isReady = true,
-                activeLens = lens,
-                activeTier = resolvedTier,
-                lastFallbackReason = reason,
-                lastError = null
-            )
-            return
+            if (updateRepeatingPreview()) {
+                _state.value = _state.value.copy(
+                    isReady = true,
+                    activeLens = lens,
+                    activeTier = resolvedTier,
+                    lastFallbackReason = reason,
+                    lastError = null
+                )
+                return
+            }
+            // Session/device died silently — purge zombie handles and fall through to clean reopen!
+            Log.w(TAG, "Fast-path preview failed on ${lens.role.label}; purging stale camera handles and reopening")
+            closeCameraLocked()
         }
 
         val switchStartMs = SystemClock.elapsedRealtime()
@@ -274,9 +353,9 @@ class Camera2CaptureEngine(
         activeCharacteristics = physChars ?: logChars
 
         // FAST PATH 2: Same logical CameraDevice (e.g. S24 cameraId="0" switching physical 2 <-> 5 <-> 6).
-        // Keep CameraDevice OPEN, flush queued repeating frames with abortCaptures(), and pipeline createCaptureSession!
-        val device = if (reuseOpenDevice) {
-            runCatching { captureSession?.abortCaptures() }
+        // Keep CameraDevice OPEN, stop repeating cleanly, and replace CaptureSession in-place!
+        var device = if (reuseOpenDevice) {
+            runCatching { captureSession?.stopRepeating() }
             cameraDevice!!
         } else {
             closeCameraLocked()
@@ -287,10 +366,35 @@ class Camera2CaptureEngine(
             }
             cameraDevice = opened
             openCameraId = targetLens.cameraId
+            if (isPaused || previewSurface?.isValid != true) {
+                closeCameraLocked()
+                return
+            }
             opened
         }
 
-        val configuredResult = configureWithTierStepDownLocked(device, targetLens, surface, resolvedTier, reason)
+        var configuredResult = configureWithTierStepDownLocked(device, targetLens, surface, resolvedTier, reason)
+        // Self-healing fallback: if reusing an open device failed (e.g. HAL died or evicted mid-switch),
+        // close cleanly, open a fresh CameraDevice, and retry configuration once!
+        if (configuredResult == null && reuseOpenDevice && !isPaused) {
+            Log.w(TAG, "Reused CameraDevice failed to reconfigure; closing and reopening camera ${targetLens.cameraId}")
+            closeCameraLocked()
+            val fresh = openCameraDevice(targetLens.cameraId)
+            if (fresh != null) {
+                device = fresh
+                cameraDevice = fresh
+                openCameraId = targetLens.cameraId
+                if (isPaused || previewSurface?.isValid != true) {
+                    closeCameraLocked()
+                    return
+                }
+                configuredResult = configureWithTierStepDownLocked(fresh, targetLens, surface, resolvedTier, reason)
+            }
+        }
+        if (isPaused) {
+            closeCameraLocked()
+            return
+        }
         if (configuredResult != null) {
             activeLens = targetLens
             openPhysicalCameraId = targetLens.physicalCameraId
@@ -410,14 +514,24 @@ class Camera2CaptureEngine(
                     }
 
                     override fun onDisconnected(camera: CameraDevice) {
-                        camera.close()
+                        Log.w(TAG, "Camera $cameraId disconnected by OS/policy; clearing handle")
+                        runCatching { camera.close() }
+                        clearDeadCameraReference(camera, scheduleForegroundRecovery = false)
                         if (!deferred.isCompleted) deferred.complete(null)
                     }
 
                     override fun onError(camera: CameraDevice, error: Int) {
-                        Log.e(TAG, "Camera $cameraId open error=$error")
-                        camera.close()
+                        Log.e(TAG, "Camera $cameraId error=$error; clearing handle")
+                        runCatching { camera.close() }
+                        val transientHardwareError =
+                            error == CameraDevice.StateCallback.ERROR_CAMERA_DEVICE ||
+                            error == CameraDevice.StateCallback.ERROR_CAMERA_SERVICE
+                        clearDeadCameraReference(camera, scheduleForegroundRecovery = transientHardwareError)
                         if (!deferred.isCompleted) deferred.complete(null)
+                    }
+
+                    override fun onClosed(camera: CameraDevice) {
+                        clearDeadCameraReference(camera, scheduleForegroundRecovery = false)
                     }
                 },
                 cameraHandler
@@ -427,6 +541,37 @@ class Camera2CaptureEngine(
             if (!deferred.isCompleted) deferred.complete(null)
         }
         return withTimeoutOrNull(6_000L) { deferred.await() }
+    }
+
+    /**
+     * Immediately purges zombie CameraDevice / CaptureSession references whenever Android disconnects
+     * or errors a camera handle asynchronously, so future opens/resumes never try to reuse a dead handle!
+     */
+    private fun clearDeadCameraReference(deadCamera: CameraDevice, scheduleForegroundRecovery: Boolean) {
+        if (cameraDevice === deadCamera) {
+            cameraDevice = null
+            captureSession = null
+            openCameraId = null
+            openPhysicalCameraId = null
+            runCatching { rawImageReader?.close() }
+            rawImageReader = null
+            runCatching { yuvImageReader?.close() }
+            yuvImageReader = null
+            _state.value = _state.value.copy(isReady = false, isCapturing = false)
+            if (scheduleForegroundRecovery && !isPaused && previewSurface?.isValid == true) {
+                val lensToRecover = activeLens
+                if (lensToRecover != null) {
+                    recoveryJob?.cancel()
+                    recoveryJob = recoveryScope.launch {
+                        kotlinx.coroutines.delay(380L)
+                        if (!isPaused && cameraDevice == null && previewSurface?.isValid == true) {
+                            Log.i(TAG, "Auto-recovering camera session on ${lensToRecover.role.label} after transient error")
+                            openLensWithRetry(lensToRecover)
+                        }
+                    }
+                }
+            }
+        }
     }
 
     private suspend fun configureSessionLocked(
@@ -507,6 +652,12 @@ class Camera2CaptureEngine(
                 override fun onConfigureFailed(session: CameraCaptureSession) {
                     if (!deferred.isCompleted) deferred.complete(null)
                 }
+
+                override fun onClosed(session: CameraCaptureSession) {
+                    if (captureSession === session) {
+                        captureSession = null
+                    }
+                }
             }
         )
         runCatching { device.createCaptureSession(sessionConfig) }.onFailure {
@@ -528,6 +679,15 @@ class Camera2CaptureEngine(
         builder.set(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_ON)
         builder.set(CaptureRequest.CONTROL_AWB_MODE, CaptureRequest.CONTROL_AWB_MODE_AUTO)
 
+        // Prefer adaptive 60fps viewfinder preview when supported (low-end <= 24fps keeps night framing bright!)
+        val fpsRanges = chars.get(CameraCharacteristics.CONTROL_AE_AVAILABLE_TARGET_FPS_RANGES)
+        val adaptive60 = fpsRanges
+            ?.filter { it.upper >= 60 && it.lower <= 24 }
+            ?.minByOrNull { it.lower }
+        if (adaptive60 != null) {
+            builder.set(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, adaptive60)
+        }
+
         applyExposureCompensation(builder, chars, currentEvBias)
         val zoom = activeLens?.zoomRatioForLogical ?: 1.0f
         if (zoom != 1.0f) {
@@ -536,15 +696,20 @@ class Camera2CaptureEngine(
         return builder
     }
 
-    private fun updateRepeatingPreview() {
-        val session = captureSession ?: return
-        val device = cameraDevice ?: return
-        val surface = previewSurface ?: return
-        val chars = activeCharacteristics ?: return
-        runCatching {
+    private fun updateRepeatingPreview(): Boolean {
+        val session = captureSession ?: return false
+        val device = cameraDevice ?: return false
+        val surface = previewSurface?.takeIf { it.isValid } ?: return false
+        val chars = activeCharacteristics ?: return false
+        return runCatching {
             val req = buildPreviewRequest(device, surface, chars).build()
             session.setRepeatingRequest(req, previewCallback, cameraHandler)
-        }
+            true
+        }.onFailure { err ->
+            Log.w(TAG, "updateRepeatingPreview failed (${err.javaClass.simpleName}); marking session stale")
+            captureSession = null
+            _state.value = _state.value.copy(isReady = false)
+        }.getOrDefault(false)
     }
 
     private fun resolvePhysicalResult(res: TotalCaptureResult, physId: String?): CaptureResult? {
@@ -581,6 +746,11 @@ class Camera2CaptureEngine(
         withContext(Dispatchers.Default) {
             val stagingDir = File(request.stagingDirPath).apply { mkdirs() }
             val captureStartMs = SystemClock.elapsedRealtime()
+
+            // Self-heal if user taps shutter right after a transient disconnect while foregrounded
+            if ((cameraDevice == null || captureSession == null) && !isPaused && previewSurface?.isValid == true) {
+                activeLens?.let { openLensWithRetry(it) }
+            }
 
             // Phase A (SHORT LOCK): grab raw/YUV buffers from Camera2 sensor & release camera immediately!
             val acquired = sessionMutex.withLock {
@@ -1649,6 +1819,7 @@ class Camera2CaptureEngine(
     }
 
     override fun release() {
+        recoveryJob?.cancel()
         closeCameraLocked()
         sessionExecutor.shutdown()
         cameraThread.quitSafely()

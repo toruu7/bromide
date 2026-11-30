@@ -11,6 +11,7 @@ import android.os.Build
 import android.os.Bundle
 import android.view.KeyEvent
 import android.view.OrientationEventListener
+import android.view.View
 import android.view.WindowManager
 import androidx.activity.ComponentActivity
 import androidx.activity.SystemBarStyle
@@ -66,6 +67,7 @@ class MainActivity : ComponentActivity(), SensorEventListener {
             statusBarStyle = SystemBarStyle.dark(android.graphics.Color.TRANSPARENT),
             navigationBarStyle = SystemBarStyle.dark(android.graphics.Color.TRANSPARENT)
         )
+        applyHighRefreshRate()
 
         sensorManager = getSystemService(Context.SENSOR_SERVICE) as SensorManager
         gravitySensor = sensorManager?.getDefaultSensor(Sensor.TYPE_GRAVITY)
@@ -131,12 +133,52 @@ class MainActivity : ComponentActivity(), SensorEventListener {
 
     override fun onResume() {
         super.onResume()
+        applyHighRefreshRate()
         orientationListener?.enable()
         gravitySensor?.let { sensor ->
             sensorManager?.registerListener(this, sensor, SensorManager.SENSOR_DELAY_UI)
         }
         if (hasCameraPermission.value) {
+            viewModel.onActivityResumed()
             viewModel.refreshSavedRoll()
+        }
+    }
+
+    override fun onWindowFocusChanged(hasFocus: Boolean) {
+        super.onWindowFocusChanged(hasFocus)
+        if (hasFocus) {
+            applyHighRefreshRate()
+        }
+    }
+
+    /**
+     * Requests the display's native highest refresh-rate mode (e.g. 120 Hz on LTPO panels)
+     * and disables Android 15+ power-savings frame-rate throttling so UI animations, dials,
+     * Film Roll swiping, and Darkroom editing run at true 120 Hz.
+     */
+    private fun applyHighRefreshRate() {
+        runCatching {
+            val activeDisplay = display ?: return
+            val currentMode = activeDisplay.mode
+            val bestMode = activeDisplay.supportedModes
+                .filter { it.physicalWidth == currentMode.physicalWidth && it.physicalHeight == currentMode.physicalHeight }
+                .maxByOrNull { it.refreshRate }
+                ?: currentMode
+
+            val lp = window.attributes
+            if (lp.preferredDisplayModeId != bestMode.modeId || lp.preferredRefreshRate != bestMode.refreshRate) {
+                lp.preferredDisplayModeId = bestMode.modeId
+                lp.preferredRefreshRate = bestMode.refreshRate
+                window.attributes = lp
+            }
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.VANILLA_ICE_CREAM) {
+                window.frameRateBoostOnTouchEnabled = true
+                window.isFrameRatePowerSavingsBalanced = false
+                window.decorView.requestedFrameRate = bestMode.refreshRate
+                window.decorView.post {
+                    runCatching { window.decorView.requestedFrameRate = bestMode.refreshRate }
+                }
+            }
         }
     }
 
@@ -145,6 +187,7 @@ class MainActivity : ComponentActivity(), SensorEventListener {
         orientationListener?.disable()
         sensorManager?.unregisterListener(this)
         setFrontFlashBrightness(false)
+        viewModel.onActivityPaused()
     }
 
     override fun onDestroy() {

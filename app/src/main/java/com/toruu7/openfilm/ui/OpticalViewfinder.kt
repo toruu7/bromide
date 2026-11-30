@@ -15,9 +15,12 @@ import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
+import androidx.compose.foundation.gestures.calculateZoom
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.MaterialTheme
@@ -47,7 +50,9 @@ import androidx.compose.ui.graphics.drawscope.rotate
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
@@ -79,6 +84,7 @@ fun OpticalViewfinder(
     isCameraReady: Boolean,
     lensSwitchSeq: Int,
     targetFocalMm: Int,
+    digitalCropFactor: Float,
     showGrid: Boolean,
     showLevel: Boolean,
     horizonRollDeg: Float,
@@ -89,6 +95,7 @@ fun OpticalViewfinder(
     onSurfaceReady: (Surface) -> Unit,
     onSurfaceDestroyed: () -> Unit,
     onTapFocus: (Float, Float) -> Unit,
+    onPinchZoom: (Float) -> Unit,
     modifier: Modifier = Modifier
 ) {
     var focusPoint by remember { mutableStateOf<Offset?>(null) }
@@ -112,6 +119,12 @@ fun OpticalViewfinder(
     LaunchedEffect(isCameraReady) {
         if (!isCameraReady && showingFrozen) {
             sawCameraNotReady = true
+        } else if (isCameraReady && showingFrozen && sawCameraNotReady) {
+            // Fallback dismissal in case SurfaceTexture frame arrived right before isCameraReady flipped
+            delay(140L)
+            if (showingFrozen) {
+                showingFrozen = false
+            }
         }
     }
 
@@ -187,6 +200,13 @@ fun OpticalViewfinder(
         animationSpec = spring(dampingRatio = Spring.DampingRatioNoBouncy, stiffness = Spring.StiffnessMediumLow),
         label = "opticalWindowScale"
     )
+    val animatedCropFactor by animateFloatAsState(
+        targetValue = digitalCropFactor.coerceIn(1.0f, 5.0f),
+        animationSpec = spring(dampingRatio = Spring.DampingRatioNoBouncy, stiffness = 520f),
+        label = "digitalCropFrameAnim"
+    )
+    val latestOnPinchZoom by rememberUpdatedState(onPinchZoom)
+    val isDigitallyCropped = animatedCropFactor > 1.02f
 
     LaunchedEffect(focusTriggerId) {
         if (focusPoint != null) {
@@ -202,7 +222,7 @@ fun OpticalViewfinder(
         } else null
     }
 
-    Box(
+    BoxWithConstraints(
         modifier = modifier
             .clipToBounds()
             .background(OpenFilmColors.PureBlack)
@@ -213,6 +233,29 @@ fun OpticalViewfinder(
                     val nx = (offset.x / size.width.coerceAtLeast(1)).coerceIn(0f, 1f)
                     val ny = (offset.y / size.height.coerceAtLeast(1)).coerceIn(0f, 1f)
                     onTapFocus(nx, ny)
+                }
+            }
+            .pointerInput(Unit) {
+                // Dedicated two-finger pinch-to-zoom recognizer (leaves 1-finger tap-to-focus instantaneous!)
+                awaitPointerEventScope {
+                    var accumZoom = 1f
+                    while (true) {
+                        val event = awaitPointerEvent()
+                        val pressedCount = event.changes.count { it.pressed }
+                        if (pressedCount >= 2) {
+                            val zoomChange = event.calculateZoom()
+                            if (zoomChange.isFinite() && zoomChange > 0f) {
+                                accumZoom *= zoomChange
+                                if (accumZoom > 1.045f || accumZoom < 0.955f) {
+                                    latestOnPinchZoom(accumZoom)
+                                    accumZoom = 1f
+                                }
+                            }
+                            event.changes.forEach { it.consume() }
+                        } else {
+                            accumZoom = 1f
+                        }
+                    }
                 }
             }
     ) {
@@ -244,6 +287,14 @@ fun OpticalViewfinder(
                             st.setDefaultBufferSize(1440, 1080)
                             applyCenterCropTransform(w, h)
                             val surf = Surface(st)
+                            // Prevent 30/60fps camera preview stream from down-voting the 120Hz UI display
+                            runCatching {
+                                if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.S) {
+                                    surf.setFrameRate(0f, Surface.FRAME_RATE_COMPATIBILITY_DEFAULT, Surface.CHANGE_FRAME_RATE_ONLY_IF_SEAMLESS)
+                                } else {
+                                    surf.setFrameRate(0f, Surface.FRAME_RATE_COMPATIBILITY_DEFAULT)
+                                }
+                            }
                             activeSurface = surf
                             onSurfaceReady(surf)
                         }
@@ -305,30 +356,41 @@ fun OpticalViewfinder(
             )
         }
 
-        // Precision Matte Framing, Corner Optical Brackets, Grid (#), Live Horizon Level (+), Fisheye/Prism Guides
+        // Compute exact bright-line crop geometry once so Canvas and floating "${targetFocalMm}mm" label lock together 1:1
+        val density = LocalDensity.current
+        val viewWPx = with(density) { maxWidth.toPx() }.coerceAtLeast(1f)
+        val viewHPx = with(density) { maxHeight.toPx() }.coerceAtLeast(1f)
+        val availW = viewWPx * windowInsetScale
+        val availH = viewHPx * windowInsetScale
+        val availAspect = availW / availH.coerceAtLeast(1f)
+        val baseFrameW: Float
+        val baseFrameH: Float
+        if (availAspect > animatedPortraitAspect) {
+            baseFrameH = availH
+            baseFrameW = availH * animatedPortraitAspect
+        } else {
+            baseFrameW = availW
+            baseFrameH = availW / animatedPortraitAspect
+        }
+        val cropFrameW = (baseFrameW / animatedCropFactor).coerceAtLeast(48f)
+        val cropFrameH = (baseFrameH / animatedCropFactor).coerceAtLeast(48f)
+        val cropLeft = (viewWPx - cropFrameW) * 0.5f
+        val cropTop = (viewHPx - cropFrameH) * 0.5f
+        val showRangefinderFrame = opticalWindowMode || isDigitallyCropped
+
+        // Precision Matte Framing, Leica Bright-Line Digital Crop Frame, Grid (#), Live Horizon Level (+), Fisheye/Prism Guides
         Canvas(modifier = Modifier.fillMaxSize()) {
             val viewW = size.width
             val viewH = size.height
-            val targetPortraitAspect = animatedPortraitAspect
-            val availW = viewW * windowInsetScale
-            val availH = viewH * windowInsetScale
-            val availAspect = availW / availH.coerceAtLeast(1f)
-            val frameW: Float
-            val frameH: Float
-            if (availAspect > targetPortraitAspect) {
-                frameH = availH
-                frameW = availH * targetPortraitAspect
-            } else {
-                frameW = availW
-                frameH = availW / targetPortraitAspect
-            }
-            val left = (viewW - frameW) * 0.5f
-            val top = (viewH - frameH) * 0.5f
+            val left = cropLeft
+            val top = cropTop
+            val frameW = cropFrameW
+            val frameH = cropFrameH
             val matteColor = if (opticalWindowMode) Color(0xF5000000) else Color(0xCC000000)
 
-            // Matte masks around exact capture crop (Ref 1 & Ref 2: bright-line rounded white rangefinder frame when compact!)
-            if (opticalWindowMode) {
-                val veil = Color(0x6E000000)
+            // Leica / Dazz bright-line rounded white crop frame whenever digitally zoomed (e.g. 35mm, 50mm, 85mm, 105mm) or Optical Window is on!
+            if (showRangefinderFrame) {
+                val veil = Color(0x73000000)
                 if (top > 0.5f) {
                     drawRect(veil, Offset.Zero, Size(viewW, top))
                     drawRect(veil, Offset(0f, top + frameH), Size(viewW, viewH - (top + frameH)))
@@ -337,16 +399,16 @@ fun OpticalViewfinder(
                     drawRect(veil, Offset(0f, top), Size(left, frameH))
                     drawRect(veil, Offset(left + frameW, top), Size(viewW - (left + frameW), frameH))
                 }
-                // Crisp Dazz Cam bright-line rounded white frameline (matches Ref 1 & Ref 2!)
+                // Crisp Leica / Dazz bright-line rounded white frameline (exact Ref 1 `35mm` & Ref 2 `85mm`!)
                 drawRoundRect(
-                    color = Color.White.copy(alpha = 0.92f),
+                    color = Color.White.copy(alpha = 0.94f),
                     topLeft = Offset(left, top),
                     size = Size(frameW.coerceAtLeast(1f), frameH.coerceAtLeast(1f)),
                     cornerRadius = androidx.compose.ui.geometry.CornerRadius(10.dp.toPx()),
                     style = Stroke(width = 1.6.dp.toPx())
                 )
             } else {
-                // Full viewfinder mode: subtle matte only if aspect ratio leaves bars; never chop outer rounded corners!
+                // Full viewfinder mode at 1.0x optical sensor: subtle matte only if aspect ratio leaves bars
                 if (top > 2f) {
                     drawRect(matteColor, Offset.Zero, Size(viewW, top))
                     drawRect(matteColor, Offset(0f, top + frameH), Size(viewW, viewH - (top + frameH)))
@@ -421,15 +483,18 @@ fun OpticalViewfinder(
             }
         }
 
-        // Rangefinder focal-length label floating cleanly above bright-line frame (Ref 1 & Ref 2)
-        if (opticalWindowMode) {
+        // Rangefinder focal-length label ("35mm", "50mm", "85mm", "105mm") anchored directly above the bright-line crop box!
+        if (showRangefinderFrame) {
+            val labelOffsetY = (cropTop - with(density) { 24.dp.toPx() })
+                .coerceAtLeast(with(density) { 46.dp.toPx() })
+                .toInt()
             Text(
                 text = "${targetFocalMm}mm",
-                style = MaterialTheme.typography.labelMedium,
-                color = Color.White.copy(alpha = 0.92f),
+                style = MaterialTheme.typography.labelLarge,
+                color = Color.White.copy(alpha = 0.95f),
                 modifier = Modifier
                     .align(Alignment.TopCenter)
-                    .padding(top = 48.dp)
+                    .offset { IntOffset(0, labelOffsetY) }
             )
         }
 

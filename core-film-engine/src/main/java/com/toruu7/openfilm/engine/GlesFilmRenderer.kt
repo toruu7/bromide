@@ -123,7 +123,8 @@ class GlesFilmRenderer(
             srcH = src1.height,
             orientation = primary.orientation,
             aspectRatio = profile.aspectRatio,
-            maxTex = min(caps.maxTextureSize, MAX_OUTPUT_LONG_EDGE)
+            maxTex = min(caps.maxTextureSize, MAX_OUTPUT_LONG_EDGE),
+            digitalCropFactor = normAcc.digitalCropFactor
         )
 
         val useFp16 = caps.supportsRgba16fFbo
@@ -190,7 +191,8 @@ class GlesFilmRenderer(
                     srcH = src2.height,
                     orientation = secondExposure.orientation,
                     aspectRatio = profile.aspectRatio,
-                    maxTex = min(caps.maxTextureSize, MAX_OUTPUT_LONG_EDGE)
+                    maxTex = min(caps.maxTextureSize, MAX_OUTPUT_LONG_EDGE),
+                    digitalCropFactor = normAcc.digitalCropFactor
                 )
                 setUniform1i(progIdt, "uSecondRotationQuad", ((secondExposure.orientation.uprightRotationDegrees / 90) % 4 + 4) % 4)
                 setUniform1i(progIdt, "uSecondFrontMirror", if (secondExposure.orientation.isFrontMirrored) 1 else 0)
@@ -875,7 +877,8 @@ class GlesFilmRenderer(
         srcH: Int,
         orientation: CaptureOrientationMetadata,
         aspectRatio: AspectRatioSpec,
-        maxTex: Int
+        maxTex: Int,
+        digitalCropFactor: Float = 1.0f
     ): Triple<Int, Int, FloatArray> {
         val rot = ((orientation.uprightRotationDegrees / 90) % 4 + 4) % 4
         val upW = if (rot == 1 || rot == 3) srcH else srcW
@@ -912,6 +915,29 @@ class GlesFilmRenderer(
                 cT = margin
                 cB = 1f - margin
                 cropH = (upH * keepFrac).roundToInt()
+            }
+        }
+
+        // Leica / Dazz rangefinder digital frame-line crop: crops true native sensor pixels inside the aspect frame
+        val clampedZoom = digitalCropFactor.coerceIn(1.0f, 5.0f)
+        if (clampedZoom > 1.005f) {
+            val invZoom = 1f / clampedZoom
+            val spanX = (cR - cL) * invZoom
+            val spanY = (cB - cT) * invZoom
+            val midX = (cL + cR) * 0.5f
+            val midY = (cT + cB) * 0.5f
+            cL = (midX - spanX * 0.5f).coerceIn(0f, 1f)
+            cR = (midX + spanX * 0.5f).coerceIn(0f, 1f)
+            cT = (midY - spanY * 0.5f).coerceIn(0f, 1f)
+            cB = (midY + spanY * 0.5f).coerceIn(0f, 1f)
+            cropW = (cropW * invZoom).roundToInt()
+            cropH = (cropH * invZoom).roundToInt()
+            // Keep a minimum 1080px long edge only on very deep digital crops so grain & timestamps stay clean
+            val croppedLong = maxOf(cropW, cropH)
+            if (croppedLong in 1 until 1080) {
+                val upScale = 1080f / croppedLong.toFloat()
+                cropW = (cropW * upScale).roundToInt()
+                cropH = (cropH * upScale).roundToInt()
             }
         }
 
