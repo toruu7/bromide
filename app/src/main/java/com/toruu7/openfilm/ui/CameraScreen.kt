@@ -256,13 +256,8 @@ fun CameraScreen(
                                 modifier = Modifier
                                     .clip(CircleShape)
                                     .background(
-                                        if (normalizedAcc.borderEnabled) Color(0x88000000)
-                                        else Color(0x66000000)
-                                    )
-                                    .border(
-                                        width = 0.75.dp,
-                                        color = if (normalizedAcc.borderEnabled) OpenFilmColors.MeterAmber.copy(alpha = 0.7f) else OpenFilmColors.SubtleRim,
-                                        shape = CircleShape
+                                        if (normalizedAcc.borderEnabled) OpenFilmColors.MeterAmber
+                                        else Color(0x7A000000)
                                     )
                                     .semantics {
                                         contentDescription = "Toggle Polaroid Frame"
@@ -272,12 +267,12 @@ fun CameraScreen(
                                         haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                                         viewModel.toggleBorderEnabled()
                                     }
-                                    .padding(horizontal = 9.dp, vertical = 5.dp)
+                                    .padding(horizontal = 10.dp, vertical = 5.dp)
                             ) {
                                 Text(
                                     text = if (normalizedAcc.borderEnabled) "Frame On" else "Frame Off",
                                     style = MaterialTheme.typography.labelSmall,
-                                    color = if (normalizedAcc.borderEnabled) OpenFilmColors.MeterAmber else OpenFilmColors.EngravedSilver
+                                    color = if (normalizedAcc.borderEnabled) OpenFilmColors.PureBlack else OpenFilmColors.Ivory
                                 )
                             }
                         }
@@ -389,7 +384,6 @@ fun CameraScreen(
                                 modifier = Modifier
                                     .clip(CircleShape)
                                     .background(OpenFilmColors.GlassBackdrop)
-                                    .border(0.75.dp, OpenFilmColors.GlassRim, CircleShape)
                                     .padding(horizontal = 14.dp, vertical = 6.dp)
                             ) {
                                 Text(banner, style = MaterialTheme.typography.labelMedium, color = OpenFilmColors.Ivory)
@@ -705,12 +699,7 @@ fun CameraScreen(
                                                 modifier = Modifier
                                                     .size(44.dp)
                                                     .clip(CircleShape)
-                                                    .background(bg)
-                                                    .border(
-                                                        width = if (active) 0.dp else 0.75.dp,
-                                                        color = if (active) Color.Transparent else OpenFilmColors.SubtleRim,
-                                                        shape = CircleShape
-                                                    ),
+                                                    .background(bg),
                                                 contentAlignment = Alignment.Center
                                             ) {
                                                 Text(
@@ -751,14 +740,13 @@ fun CameraScreen(
                         .padding(horizontal = 28.dp)
                         .padding(top = 4.dp, bottom = 22.dp)
                 ) {
-                    // Far Left: Clean Rounded-Square Film Roll Thumbnail (48dp, 10dp corners)
+                    // Far Left: Clean Borderless Rounded-Square Film Roll Thumbnail (48dp, 10dp corners)
                     Box(
                         modifier = Modifier
                             .align(Alignment.CenterStart)
                             .size(48.dp)
                             .clip(RoundedCornerShape(10.dp))
                             .background(OpenFilmColors.DeckSurface)
-                            .border(0.75.dp, OpenFilmColors.SubtleRim, RoundedCornerShape(10.dp))
                             .semantics {
                                 contentDescription = "Open Film Roll"
                                 role = Role.Button
@@ -850,12 +838,7 @@ fun CameraScreen(
                                 .height(20.dp)
                                 .width(34.dp)
                                 .clip(CircleShape)
-                                .background(if (hasOpticalOrGlow) OpenFilmColors.MeterAmber.copy(alpha = 0.22f) else OpenFilmColors.DeckSurface)
-                                .border(
-                                    width = 0.75.dp,
-                                    color = if (hasOpticalOrGlow) OpenFilmColors.MeterAmber else OpenFilmColors.Hairline,
-                                    shape = CircleShape
-                                )
+                                .background(if (hasOpticalOrGlow) OpenFilmColors.MeterAmber.copy(alpha = 0.24f) else OpenFilmColors.DeckSurface)
                                 .semantics {
                                     contentDescription = "Filters and Optics"
                                     role = Role.Button

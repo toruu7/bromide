@@ -28,25 +28,25 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 
 /**
- * Apple-inspired darkroom palette: obsidian ground, elevated translucent dark materials,
- * subtle specular edge rims, crisp warm ivory type, and a single light-meter amber accent.
+ * Apple HIG dark-mode surface hierarchy: pure OLED black ground, elevated system-gray
+ * tonal materials (no artificial outline strokes), crisp ivory type, and warm camera amber.
  */
 object OpenFilmColors {
     val PureBlack = Color(0xFF000000)
-    val BodyMatte = Color(0xFF0B0B0D)
-    val DeckSurface = Color(0xFF161618)
-    val RecessedWell = Color(0xFF1F1F23)
-    val ElevatedCapsule = Color(0xFF26262B)
-    val ActivePillFill = Color(0xFF3A3A40)
-    val GlassBackdrop = Color(0xC4161619)
-    val GlassRim = Color(0x26FFFFFF)
-    val SubtleRim = Color(0x16FFFFFF)
-    val Hairline = Color(0xFF2E2E34)
-    val MeterAmber = Color(0xFFFFB300)
+    val BodyMatte = Color(0xFF0C0C0E)
+    val DeckSurface = Color(0xFF1C1C1E)
+    val RecessedWell = Color(0xFF242426)
+    val ElevatedCapsule = Color(0xFF2C2C2E)
+    val ActivePillFill = Color(0xFF3A3A3C)
+    val GlassBackdrop = Color(0xCC1C1C1E)
+    val GlassRim = Color(0x00FFFFFF)
+    val SubtleRim = Color(0x00FFFFFF)
+    val Hairline = Color(0xFF2C2C2E)
+    val MeterAmber = Color(0xFFFFD026)
     val LedOrange = Color(0xFFFF6B1A)
     val Ivory = Color(0xFFF5F5F7)
-    val EngravedSilver = Color(0xFFA1A1AA)
-    val DimMarking = Color(0xFF6B6B73)
+    val EngravedSilver = Color(0xFF98989F)
+    val DimMarking = Color(0xFF636366)
     val LevelGreen = Color(0xFF30D158)
     val ShutterRed = Color(0xFFFF453A)
 }

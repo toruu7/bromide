@@ -3,6 +3,7 @@ package com.toruu7.openfilm.ui
 import android.app.Application
 import android.content.ContentUris
 import android.content.ContentValues
+import android.content.Context
 import android.content.IntentSender
 import android.graphics.Bitmap
 import android.net.Uri
@@ -41,6 +42,8 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import kotlinx.serialization.encodeToString
+import kotlinx.serialization.json.Json
 import java.io.File
 import java.util.UUID
 import java.util.concurrent.atomic.AtomicReference
@@ -90,8 +93,15 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
     val darkroomEngine: DarkroomRenderEngine = app.darkroomEngine
 
     private val stagingDir = File(application.filesDir, "negative_staging").apply { mkdirs() }
+    private val prefs = application.getSharedPreferences("bromide_prefs", Context.MODE_PRIVATE)
+    private val prefJson = Json { ignoreUnknownKeys = true; encodeDefaults = true }
 
-    private val _uiState = MutableStateFlow(CameraUiState())
+    private var userExplicitTimestamp: Boolean = prefs.getBoolean(KEY_TIMESTAMP_USER_SET, false)
+    private var savedLensRole: LensRole? = prefs.getString(KEY_LENS_ROLE, null)?.let { name ->
+        runCatching { LensRole.valueOf(name) }.getOrNull()
+    }
+
+    private val _uiState = MutableStateFlow(loadPersistedUiState())
     val uiState: StateFlow<CameraUiState> = _uiState.asStateFlow()
 
     private val _savedGallery = MutableStateFlow<List<SavedMediaPhoto>>(emptyList())
@@ -108,10 +118,93 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
     private var timerJob: Job? = null
     private var lensSwitchJob: Job? = null
     private val pendingLensRole = AtomicReference<LensRole?>(null)
-    private var lastBackLensRole: LensRole = LensRole.MAIN_WIDE
+    private var lastBackLensRole: LensRole = savedLensRole?.takeIf { it != LensRole.FRONT } ?: LensRole.MAIN_WIDE
     private var lastRollUpdateMs: Long = 0L
 
+    companion object {
+        private const val KEY_CAMERA_ID = "selected_camera_id"
+        private const val KEY_ACCESSORIES_JSON = "accessories_json"
+        private const val KEY_TIMESTAMP_USER_SET = "timestamp_user_set"
+        private const val KEY_EV_BIAS = "ev_bias"
+        private const val KEY_WB_KELVIN = "wb_kelvin"
+        private const val KEY_FLASH_ENABLED = "flash_enabled"
+        private const val KEY_TIMER_SECONDS = "timer_seconds"
+        private const val KEY_SHOW_GRID = "show_grid"
+        private const val KEY_SHOW_LEVEL = "show_level"
+        private const val KEY_OPTICAL_WINDOW = "optical_window_mode"
+        private const val KEY_SAVE_DNG = "save_dng_override"
+        private const val KEY_LENS_ROLE = "lens_role"
+    }
+
+    private fun loadPersistedUiState(): CameraUiState {
+        val camId = prefs.getString(KEY_CAMERA_ID, "solaris_35") ?: "solaris_35"
+        val profile = BuiltInCameraCatalog.cameraById(camId)
+        val rawAcc = prefs.getString(KEY_ACCESSORIES_JSON, null)
+        val decodedAcc = if (!rawAcc.isNullOrBlank()) {
+            runCatching { prefJson.decodeFromString<AccessoryState>(rawAcc) }.getOrNull()
+        } else null
+        val acc = (decodedAcc ?: AccessoryState(timestampEnabled = profile.defaultTimestampEnabled))
+            .normalizedFor(profile)
+        val ev = prefs.getFloat(KEY_EV_BIAS, 0f).coerceIn(-2.0f, 2.0f)
+        val wbRaw = prefs.getInt(KEY_WB_KELVIN, -1)
+        val wb = if (wbRaw in 2600..7800) wbRaw else null
+        val flash = prefs.getBoolean(KEY_FLASH_ENABLED, false)
+        val timer = prefs.getInt(KEY_TIMER_SECONDS, 0).let { if (it in listOf(0, 3, 10)) it else 0 }
+        val grid = prefs.getBoolean(KEY_SHOW_GRID, true)
+        val level = prefs.getBoolean(KEY_SHOW_LEVEL, false)
+        val optWin = prefs.getBoolean(KEY_OPTICAL_WINDOW, false)
+        val dngRaw = prefs.getInt(KEY_SAVE_DNG, -1)
+        val dngOverride = when (dngRaw) {
+            0 -> false
+            1 -> true
+            else -> null
+        }
+        return CameraUiState(
+            selectedCamera = profile,
+            accessories = acc,
+            evBias = ev,
+            wbKelvin = wb,
+            flashEnabled = flash,
+            timerSeconds = timer,
+            showGrid = grid,
+            showLevel = level,
+            opticalWindowMode = optWin,
+            saveDngOverride = dngOverride
+        )
+    }
+
+    private fun persistSettings(state: CameraUiState = _uiState.value) {
+        val accStr = runCatching { prefJson.encodeToString(state.accessories) }.getOrNull()
+        prefs.edit().apply {
+            putString(KEY_CAMERA_ID, state.selectedCamera.id)
+            if (accStr != null) putString(KEY_ACCESSORIES_JSON, accStr)
+            putBoolean(KEY_TIMESTAMP_USER_SET, userExplicitTimestamp)
+            putFloat(KEY_EV_BIAS, state.evBias)
+            putInt(KEY_WB_KELVIN, state.wbKelvin ?: -1)
+            putBoolean(KEY_FLASH_ENABLED, state.flashEnabled)
+            putInt(KEY_TIMER_SECONDS, state.timerSeconds)
+            putBoolean(KEY_SHOW_GRID, state.showGrid)
+            putBoolean(KEY_SHOW_LEVEL, state.showLevel)
+            putBoolean(KEY_OPTICAL_WINDOW, state.opticalWindowMode)
+            putInt(
+                KEY_SAVE_DNG,
+                when (state.saveDngOverride) {
+                    true -> 1
+                    false -> 0
+                    null -> -1
+                }
+            )
+            savedLensRole?.let { putString(KEY_LENS_ROLE, it.name) }
+            apply()
+        }
+    }
+
     init {
+        val restored = _uiState.value
+        engine.setExposureBias(restored.evBias)
+        engine.setWhiteBalanceKelvin(restored.wbKelvin)
+        engine.setFlashEnabled(restored.flashEnabled)
+        renderQueue.prewarmLook(BuiltInCameraCatalog.lookFor(restored.selectedCamera))
         viewModelScope.launch {
             renderQueue.pendingCount.collect { count ->
                 if (count == 0) refreshSavedRoll()
@@ -124,6 +217,12 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
         initialized = true
         viewModelScope.launch {
             engine.initialize()
+            val desiredLens = savedLensRole
+            if (desiredLens != null && desiredLens != engineState.value.activeLens?.role &&
+                engineState.value.availableLenses.any { it.role == desiredLens }
+            ) {
+                engine.switchLens(desiredLens)
+            }
         }
     }
 
@@ -277,6 +376,12 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
                 engine.initialize()
             }
             engine.attachPreviewSurface(surface)
+            val desiredLens = savedLensRole
+            if (desiredLens != null && desiredLens != engineState.value.activeLens?.role &&
+                engineState.value.availableLenses.any { it.role == desiredLens }
+            ) {
+                engine.switchLens(desiredLens)
+            }
         }
     }
 
@@ -304,13 +409,18 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
 
     fun selectCamera(profile: CameraProfile) {
         val currentAcc = _uiState.value.accessories
-            .copy(timestampEnabled = profile.defaultTimestampEnabled)
+            .let { acc ->
+                // Respect user's explicit Date Stamp preference across camera switches & restarts!
+                if (userExplicitTimestamp) acc else acc.copy(timestampEnabled = profile.defaultTimestampEnabled)
+            }
             .normalizedFor(profile)
-        _uiState.value = _uiState.value.copy(
+        val next = _uiState.value.copy(
             selectedCamera = profile,
             accessories = currentAcc,
             statusBanner = "${profile.displayName} · ${profile.aspectRatio.label}"
         )
+        _uiState.value = next
+        persistSettings(next)
         // Pre-compile binary LUT cache in background so first shot with this camera renders fast
         renderQueue.prewarmLook(BuiltInCameraCatalog.lookFor(profile))
         clearBannerSoon()
@@ -320,6 +430,8 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
         val currentEffective = _uiState.value.requestedLensRole ?: engineState.value.activeLens?.role
         if (currentEffective == role && engineState.value.isReady && pendingLensRole.get() == null) return
         if (role != LensRole.FRONT) lastBackLensRole = role
+        savedLensRole = role
+        persistSettings()
         // Optimistic instant pill update + bump sequence so OpticalViewfinder snapshots the live frame at t=0ms
         _uiState.value = _uiState.value.copy(
             requestedLensRole = role,
@@ -351,49 +463,65 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
     fun setEvBias(ev: Float) {
         val snapped = (Math.round(ev * 10f) / 10f).coerceIn(-2.0f, 2.0f)
         if (_uiState.value.evBias != snapped) {
-            _uiState.value = _uiState.value.copy(evBias = snapped)
+            val next = _uiState.value.copy(evBias = snapped)
+            _uiState.value = next
             engine.setExposureBias(snapped)
+            persistSettings(next)
         }
     }
 
     fun setWbKelvin(kelvin: Int?) {
         val clamped = kelvin?.coerceIn(2600, 7800)
         if (_uiState.value.wbKelvin != clamped) {
-            _uiState.value = _uiState.value.copy(wbKelvin = clamped)
+            val next = _uiState.value.copy(wbKelvin = clamped)
+            _uiState.value = next
             engine.setWhiteBalanceKelvin(clamped)
+            persistSettings(next)
         }
     }
 
     fun toggleFlash() {
-        val next = !_uiState.value.flashEnabled
-        _uiState.value = _uiState.value.copy(flashEnabled = next)
-        engine.setFlashEnabled(next)
+        val nextFlash = !_uiState.value.flashEnabled
+        val next = _uiState.value.copy(flashEnabled = nextFlash)
+        _uiState.value = next
+        engine.setFlashEnabled(nextFlash)
+        persistSettings(next)
     }
 
     fun cycleSelfTimer() {
-        val next = when (_uiState.value.timerSeconds) {
+        val nextSec = when (_uiState.value.timerSeconds) {
             0 -> 3
             3 -> 10
             else -> 0
         }
-        _uiState.value = _uiState.value.copy(timerSeconds = next)
+        val next = _uiState.value.copy(timerSeconds = nextSec)
+        _uiState.value = next
+        persistSettings(next)
     }
 
     fun toggleGrid() {
-        _uiState.value = _uiState.value.copy(showGrid = !_uiState.value.showGrid)
+        val next = _uiState.value.copy(showGrid = !_uiState.value.showGrid)
+        _uiState.value = next
+        persistSettings(next)
     }
 
     fun toggleLevel() {
-        _uiState.value = _uiState.value.copy(showLevel = !_uiState.value.showLevel)
+        val next = _uiState.value.copy(showLevel = !_uiState.value.showLevel)
+        _uiState.value = next
+        persistSettings(next)
     }
 
     fun toggleOpticalWindow() {
-        _uiState.value = _uiState.value.copy(opticalWindowMode = !_uiState.value.opticalWindowMode)
+        val next = _uiState.value.copy(opticalWindowMode = !_uiState.value.opticalWindowMode)
+        _uiState.value = next
+        persistSettings(next)
     }
 
     fun toggleSaveDngOverride() {
         val cur = _uiState.value.saveDngOverride ?: _uiState.value.selectedCamera.defaultSaveDng
-        _uiState.value = _uiState.value.copy(saveDngOverride = !cur)
+        val next = _uiState.value.copy(saveDngOverride = !cur)
+        _uiState.value = next
+        persistSettings(next)
     }
 
     fun triggerTapToFocus(normX: Float, normY: Float) {
@@ -410,8 +538,11 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
     fun setGlowIntensity(v: Float) = updateAccessories { it.copy(glowIntensity = v.coerceIn(0f, 1f)) }
     fun setHalationBoost(v: Float) = updateAccessories { it.copy(halationBoost = v.coerceIn(0f, 1.1f)) }
     fun setDustIntensity(v: Float) = updateAccessories { it.copy(dustScratchesIntensity = v.coerceIn(0f, 1f)) }
-    fun resetAccessories() = updateAccessories {
-        AccessoryState(timestampEnabled = _uiState.value.selectedCamera.defaultTimestampEnabled)
+    fun resetAccessories() = updateAccessories { cur ->
+        AccessoryState(
+            timestampEnabled = if (userExplicitTimestamp) cur.timestampEnabled else _uiState.value.selectedCamera.defaultTimestampEnabled,
+            borderEnabled = cur.borderEnabled
+        )
     }
 
     fun setFisheye(mode: FisheyeMode) = updateAccessories { it.copy(fisheye = mode) }
@@ -453,7 +584,10 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
     }
     fun toggleLightLeak() = updateAccessories { it.copy(lightLeakEnabled = !it.lightLeakEnabled) }
     fun toggleJitter() = updateAccessories { it.copy(jitterEnabled = !it.jitterEnabled) }
-    fun toggleTimestamp() = updateAccessories { it.copy(timestampEnabled = !it.timestampEnabled) }
+    fun toggleTimestamp() {
+        userExplicitTimestamp = true
+        updateAccessories { it.copy(timestampEnabled = !it.timestampEnabled) }
+    }
     fun toggleBorderEnabled() = updateAccessories { it.copy(borderEnabled = !it.borderEnabled) }
 
     fun discardPendingShotOne() {
@@ -463,8 +597,10 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
 
     private fun updateAccessories(transform: (AccessoryState) -> AccessoryState) {
         val profile = _uiState.value.selectedCamera
-        val next = transform(_uiState.value.accessories).normalizedFor(profile)
-        _uiState.value = _uiState.value.copy(accessories = next)
+        val nextAcc = transform(_uiState.value.accessories).normalizedFor(profile)
+        val next = _uiState.value.copy(accessories = nextAcc)
+        _uiState.value = next
+        persistSettings(next)
     }
 
     fun capturePhoto(onFrontFlashBrightness: (Boolean) -> Unit = {}) {

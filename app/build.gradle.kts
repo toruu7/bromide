@@ -42,15 +42,15 @@ android {
             isMinifyEnabled = false
         }
         release {
-            isMinifyEnabled = true
-            isShrinkResources = true
+            isMinifyEnabled = false
+            isShrinkResources = false
             val relSigning = signingConfigs.getByName("release")
             signingConfig = if (relSigning.storeFile != null) relSigning else signingConfigs.getByName("debug")
-            proguardFiles(
-                getDefaultProguardFile("proguard-android-optimize.txt"),
-                "proguard-rules.pro"
-            )
         }
+    }
+
+    androidResources {
+        noCompress += listOf("cube", "so")
     }
 
     buildFeatures {

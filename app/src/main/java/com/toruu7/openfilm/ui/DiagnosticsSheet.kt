@@ -93,7 +93,10 @@ fun DiagnosticsSheet(
                     ) {
                         Text("Export JSON", color = OpenFilmColors.PureBlack)
                     }
-                    OutlinedButton(onClick = onResetCircuitBreakers) {
+                    Button(
+                        onClick = onResetCircuitBreakers,
+                        colors = ButtonDefaults.buttonColors(containerColor = OpenFilmColors.ElevatedCapsule)
+                    ) {
                         Text("Reset Tiers", color = OpenFilmColors.Ivory)
                     }
                 }
@@ -104,7 +107,6 @@ fun DiagnosticsSheet(
                     Surface(
                         shape = OpenFilmShapes.Card,
                         color = OpenFilmColors.ElevatedCapsule,
-                        border = BorderStroke(0.75.dp, OpenFilmColors.SubtleRim),
                         modifier = Modifier.fillMaxWidth()
                     ) {
                         Column(modifier = Modifier.padding(12.dp)) {
@@ -143,9 +145,8 @@ fun DiagnosticsSheet(
 
             items(traces.take(15), key = { it.shotId }) { tr ->
                 Surface(
-                    shape = RoundedCornerShape(10.dp),
-                    color = OpenFilmColors.BodyMatte,
-                    border = BorderStroke(1.dp, OpenFilmColors.Hairline),
+                    shape = RoundedCornerShape(12.dp),
+                    color = OpenFilmColors.ElevatedCapsule,
                     modifier = Modifier.fillMaxWidth()
                 ) {
                     Column(modifier = Modifier.padding(10.dp)) {

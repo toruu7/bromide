@@ -23,7 +23,6 @@ import androidx.compose.animation.slideOutVertically
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
-import androidx.compose.foundation.border
 import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -42,6 +41,8 @@ import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items
+import androidx.compose.foundation.pager.HorizontalPager
+import androidx.compose.foundation.pager.rememberPagerState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
@@ -55,6 +56,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
@@ -115,7 +117,7 @@ fun FilmRollOverlay(
     onEditPhoto: (Uri) -> Unit,
     onClose: () -> Unit
 ) {
-    var selectedPhoto by remember { mutableStateOf<ContactSheetEntry?>(null) }
+    var lightboxOpenUri by remember { mutableStateOf<Uri?>(null) }
     var isSelectionMode by remember { mutableStateOf(false) }
     var selectedUris by remember { mutableStateOf<Set<Uri>>(emptySet()) }
     var confirmDeleteUris by remember { mutableStateOf<List<Uri>?>(null) }
@@ -139,14 +141,13 @@ fun FilmRollOverlay(
         if (result.resultCode == Activity.RESULT_OK) {
             selectedUris = emptySet()
             isSelectionMode = false
-            selectedPhoto = null
         }
         onRefreshRoll()
     }
 
     BackHandler {
         when {
-            selectedPhoto != null -> selectedPhoto = null
+            lightboxOpenUri != null -> lightboxOpenUri = null
             isSelectionMode -> {
                 isSelectionMode = false
                 selectedUris = emptySet()
@@ -183,16 +184,25 @@ fun FilmRollOverlay(
         liveEntries + persisted
     }
 
-    val selectableUris = remember(entries) {
-        entries.mapNotNull { if (!it.isDeveloping) it.uri else null }
+    val viewableEntries = remember(entries) {
+        entries.filter { !it.isDeveloping && it.uri != null }
+    }
+    val selectableUris = remember(viewableEntries) {
+        viewableEntries.mapNotNull { it.uri }
     }
 
     fun executeBatchDelete(uris: List<Uri>) {
         if (uris.isEmpty()) return
         val uriSet = uris.toSet()
-        // If deleting from Lightbox, close Lightbox immediately so user never sees a dead photo
-        if (selectedPhoto?.uri in uriSet) {
-            selectedPhoto = null
+        // If deleting current lightbox photo, smoothly advance to the adjacent remaining photo (or close if none left)
+        if (lightboxOpenUri in uriSet) {
+            val curIdx = viewableEntries.indexOfFirst { it.uri == lightboxOpenUri }
+            val remaining = viewableEntries.filter { it.uri !in uriSet }
+            lightboxOpenUri = if (remaining.isEmpty()) {
+                null
+            } else {
+                remaining[curIdx.coerceIn(0, remaining.lastIndex)].uri
+            }
         }
         selectedUris = selectedUris - uriSet
         if (selectedUris.isEmpty()) {
@@ -237,14 +247,28 @@ fun FilmRollOverlay(
             .statusBarsPadding()
             .navigationBarsPadding()
     ) {
-        val active = selectedPhoto
-        if (active != null && active.uri != null) {
-            // --- APPLE-ROUNDED DARKROOM LIGHTBOX ---
-            val fullBmp by produceState<Bitmap?>(initialValue = null, active.uri) {
-                value = loadDownsampledBitmap(context, active.uri, maxDim = 2048)
+        val openUri = lightboxOpenUri
+        if (openUri != null && viewableEntries.isNotEmpty()) {
+            // --- APPLE PHOTOS HORIZONTAL-SWIPE LIGHTBOX ---
+            val initialIdx = remember(openUri, viewableEntries.size) {
+                viewableEntries.indexOfFirst { it.uri == openUri }.coerceAtLeast(0)
             }
-            val dateText = remember(active.timestampMs) {
-                SimpleDateFormat("yyyy-MM-dd  HH:mm", Locale.US).format(Date(active.timestampMs))
+            val pagerState = rememberPagerState(
+                initialPage = initialIdx,
+                pageCount = { viewableEntries.size }
+            )
+            // Keep lightboxOpenUri synchronized as user swipes left/right
+            LaunchedEffect(pagerState.currentPage, viewableEntries) {
+                val cur = viewableEntries.getOrNull(pagerState.currentPage)?.uri
+                if (cur != null && cur != lightboxOpenUri) {
+                    lightboxOpenUri = cur
+                }
+            }
+            val active = viewableEntries.getOrNull(pagerState.currentPage) ?: viewableEntries.first()
+            val activeUri = active.uri!!
+            val dateText = remember(active.timestampMs, pagerState.currentPage, viewableEntries.size) {
+                val d = SimpleDateFormat("MMM d · HH:mm", Locale.US).format(Date(active.timestampMs))
+                if (viewableEntries.size > 1) "${pagerState.currentPage + 1} of ${viewableEntries.size}  ·  $d" else d
             }
 
             Column(modifier = Modifier.fillMaxSize()) {
@@ -255,41 +279,55 @@ fun FilmRollOverlay(
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.SpaceBetween
                 ) {
-                    CircleNavButton(onClick = { selectedPhoto = null }) {
+                    CircleNavButton(onClick = { lightboxOpenUri = null }) {
                         Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Back", tint = OpenFilmColors.Ivory, modifier = Modifier.size(20.dp))
                     }
                     Column(horizontalAlignment = Alignment.CenterHorizontally) {
                         Text(active.label, style = MaterialTheme.typography.labelLarge, color = OpenFilmColors.Ivory)
                         Text(dateText, style = MaterialTheme.typography.labelSmall, color = OpenFilmColors.EngravedSilver)
                     }
-                    CircleNavButton(onClick = { confirmDeleteUris = listOf(active.uri) }) {
+                    CircleNavButton(onClick = { confirmDeleteUris = listOf(activeUri) }) {
                         Icon(Icons.Default.Delete, contentDescription = "Delete", tint = OpenFilmColors.EngravedSilver, modifier = Modifier.size(20.dp))
                     }
                 }
 
-                Box(
+                HorizontalPager(
+                    state = pagerState,
+                    beyondViewportPageCount = 1,
+                    pageSpacing = 12.dp,
+                    key = { idx -> viewableEntries.getOrNull(idx)?.id ?: idx },
                     modifier = Modifier
                         .fillMaxWidth()
                         .weight(1f)
-                        .padding(horizontal = 12.dp, vertical = 4.dp)
-                        .clip(OpenFilmShapes.Card),
-                    contentAlignment = Alignment.Center
-                ) {
-                    if (fullBmp != null) {
-                        Image(
-                            bitmap = fullBmp!!.asImageBitmap(),
-                            contentDescription = active.label,
-                            contentScale = ContentScale.Fit,
-                            modifier = Modifier
-                                .fillMaxSize()
-                                .clip(OpenFilmShapes.Card)
-                        )
-                    } else {
-                        CircularProgressIndicator(color = OpenFilmColors.MeterAmber, strokeWidth = 2.dp)
+                ) { page ->
+                    val pageEntry = viewableEntries.getOrNull(page)
+                    val pageUri = pageEntry?.uri
+                    val fullBmp by produceState<Bitmap?>(initialValue = null, pageUri) {
+                        value = pageUri?.let { loadDownsampledBitmap(context, it, maxDim = 2048) }
+                    }
+                    Box(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .padding(horizontal = 12.dp, vertical = 4.dp)
+                            .clip(OpenFilmShapes.Card),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        if (fullBmp != null) {
+                            Image(
+                                bitmap = fullBmp!!.asImageBitmap(),
+                                contentDescription = pageEntry?.label ?: "Photo",
+                                contentScale = ContentScale.Fit,
+                                modifier = Modifier
+                                    .fillMaxSize()
+                                    .clip(OpenFilmShapes.Card)
+                            )
+                        } else {
+                            CircularProgressIndicator(color = OpenFilmColors.MeterAmber, strokeWidth = 2.dp)
+                        }
                     }
                 }
 
-                // Floating Apple Capsule Action Bar: Edit (Liit Darkroom), Share, Open
+                // Floating Apple Capsule Action Bar: Edit (Liit Darkroom), Share, Open — pure tonal chrome, zero AI borders!
                 Box(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -300,7 +338,6 @@ fun FilmRollOverlay(
                         modifier = Modifier
                             .clip(CircleShape)
                             .background(OpenFilmColors.DeckSurface)
-                            .border(0.75.dp, OpenFilmColors.SubtleRim, CircleShape)
                             .padding(horizontal = 8.dp, vertical = 6.dp),
                         horizontalArrangement = Arrangement.spacedBy(8.dp),
                         verticalAlignment = Alignment.CenterVertically
@@ -312,7 +349,7 @@ fun FilmRollOverlay(
                                 .background(OpenFilmColors.MeterAmber)
                                 .appleClickable(pressedScale = 0.94f) {
                                     haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                    onEditPhoto(active.uri)
+                                    onEditPhoto(activeUri)
                                 }
                                 .padding(horizontal = 18.dp),
                             verticalAlignment = Alignment.CenterVertically,
@@ -324,7 +361,7 @@ fun FilmRollOverlay(
 
                         CircleNavButton(
                             bg = OpenFilmColors.ElevatedCapsule,
-                            onClick = { shareUris(listOf(active.uri)) }
+                            onClick = { shareUris(listOf(activeUri)) }
                         ) {
                             Icon(Icons.Default.Share, contentDescription = "Share", tint = OpenFilmColors.Ivory, modifier = Modifier.size(19.dp))
                         }
@@ -333,7 +370,7 @@ fun FilmRollOverlay(
                             bg = OpenFilmColors.ElevatedCapsule,
                             onClick = {
                                 val open = Intent(Intent.ACTION_VIEW).apply {
-                                    setDataAndType(active.uri, "image/jpeg")
+                                    setDataAndType(activeUri, "image/jpeg")
                                     addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
                                 }
                                 runCatching { context.startActivity(open) }
@@ -407,7 +444,6 @@ fun FilmRollOverlay(
                                     .height(38.dp)
                                     .clip(CircleShape)
                                     .background(OpenFilmColors.DeckSurface)
-                                    .border(0.75.dp, OpenFilmColors.SubtleRim, CircleShape)
                                     .semantics {
                                         contentDescription = "Import Photo"
                                         role = Role.Button
@@ -488,7 +524,7 @@ fun FilmRollOverlay(
                                     if (isSelectionMode) {
                                         selectedUris = if (uri in selectedUris) selectedUris - uri else selectedUris + uri
                                     } else {
-                                        selectedPhoto = entry
+                                        lightboxOpenUri = uri
                                     }
                                 },
                                 onLongClick = {
@@ -525,7 +561,6 @@ fun FilmRollOverlay(
                     modifier = Modifier
                         .clip(CircleShape)
                         .background(OpenFilmColors.GlassBackdrop)
-                        .border(0.75.dp, OpenFilmColors.GlassRim, CircleShape)
                         .padding(horizontal = 10.dp, vertical = 7.dp),
                     horizontalArrangement = Arrangement.spacedBy(10.dp),
                     verticalAlignment = Alignment.CenterVertically
@@ -569,17 +604,12 @@ fun FilmRollOverlay(
                         }
                     }
 
-                    // Batch Delete Pill
+                    // Batch Delete Pill — tonal red fill, zero AI stroke
                     Row(
                         modifier = Modifier
                             .height(42.dp)
                             .clip(CircleShape)
-                            .background(if (hasSelection) OpenFilmColors.ShutterRed.copy(alpha = 0.20f) else OpenFilmColors.ElevatedCapsule)
-                            .border(
-                                width = 0.75.dp,
-                                color = if (hasSelection) OpenFilmColors.ShutterRed.copy(alpha = 0.65f) else OpenFilmColors.SubtleRim,
-                                shape = CircleShape
-                            )
+                            .background(if (hasSelection) OpenFilmColors.ShutterRed.copy(alpha = 0.22f) else OpenFilmColors.ElevatedCapsule)
                             .semantics {
                                 contentDescription = "Delete Selected"
                                 role = Role.Button
@@ -654,13 +684,8 @@ private fun HeaderActionPill(
             .height(38.dp)
             .clip(CircleShape)
             .background(if (accent) OpenFilmColors.MeterAmber else OpenFilmColors.DeckSurface)
-            .border(
-                width = if (accent) 0.dp else 0.75.dp,
-                color = if (accent) Color.Transparent else OpenFilmColors.SubtleRim,
-                shape = CircleShape
-            )
             .appleClickable(pressedScale = 0.93f, onClick = onClick)
-            .padding(horizontal = 13.dp),
+            .padding(horizontal = 14.dp),
         contentAlignment = Alignment.Center
     ) {
         Text(
@@ -683,7 +708,6 @@ private fun CircleNavButton(
             .size(42.dp)
             .clip(CircleShape)
             .background(bg)
-            .border(0.75.dp, OpenFilmColors.SubtleRim, CircleShape)
             .appleClickable(enabled = enabled, pressedScale = 0.90f, onClick = onClick),
         contentAlignment = Alignment.Center
     ) {
@@ -712,7 +736,7 @@ private fun ContactSheetTile(
     }
 
     val tileScale by animateFloatAsState(
-        targetValue = if (isSelected) 0.93f else 1f,
+        targetValue = if (isSelected) 0.92f else 1f,
         animationSpec = OpenFilmMotion.snappySpring(),
         label = "rollTileSelectScale"
     )
@@ -726,14 +750,7 @@ private fun ContactSheetTile(
                 scaleY = tileScale
             }
             .clip(OpenFilmShapes.PhotoCell)
-            .background(OpenFilmColors.RecessedWell)
-            .then(
-                when {
-                    isSelected -> Modifier.border(2.2.dp, OpenFilmColors.MeterAmber, OpenFilmShapes.PhotoCell)
-                    entry.isDeveloping -> Modifier.border(1.5.dp, OpenFilmColors.MeterAmber, OpenFilmShapes.PhotoCell)
-                    else -> Modifier.border(0.5.dp, OpenFilmColors.SubtleRim, OpenFilmShapes.PhotoCell)
-                }
-            )
+            .background(OpenFilmColors.DeckSurface)
             .combinedClickable(
                 enabled = !entry.isDeveloping && entry.uri != null,
                 onClick = onClick,
@@ -754,7 +771,7 @@ private fun ContactSheetTile(
             Box(
                 modifier = Modifier
                     .fillMaxSize()
-                    .background(Color.Black.copy(alpha = 0.22f))
+                    .background(Color.Black.copy(alpha = 0.28f))
             )
         }
 
@@ -765,12 +782,7 @@ private fun ContactSheetTile(
                     .padding(7.dp)
                     .size(22.dp)
                     .clip(CircleShape)
-                    .background(if (isSelected) OpenFilmColors.MeterAmber else Color(0x66000000))
-                    .border(
-                        width = if (isSelected) 0.dp else 1.5.dp,
-                        color = if (isSelected) Color.Transparent else Color.White.copy(alpha = 0.85f),
-                        shape = CircleShape
-                    ),
+                    .background(if (isSelected) OpenFilmColors.MeterAmber else Color(0x881C1C1E)),
                 contentAlignment = Alignment.Center
             ) {
                 if (isSelected) {

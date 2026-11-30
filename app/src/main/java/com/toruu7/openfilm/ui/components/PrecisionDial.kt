@@ -87,12 +87,11 @@ fun PrecisionInstrumentDial(
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(8.dp)
     ) {
-        // Apple-style full-pill segmented EV / WB toggle
+        // Apple-style full-pill segmented EV / WB toggle — pure tonal well, zero outline stroke
         Row(
             modifier = Modifier
                 .clip(CircleShape)
                 .background(OpenFilmColors.RecessedWell)
-                .border(0.75.dp, OpenFilmColors.SubtleRim, CircleShape)
                 .padding(3.dp),
             verticalAlignment = Alignment.CenterVertically
         ) {
@@ -123,7 +122,6 @@ fun PrecisionInstrumentDial(
                 .height(38.dp)
                 .clip(CircleShape)
                 .background(OpenFilmColors.DeckSurface)
-                .border(0.75.dp, OpenFilmColors.SubtleRim, CircleShape)
                 .pointerInput(dialMode) {
                     detectHorizontalDragGestures(
                         onDragStart = {
@@ -238,11 +236,6 @@ fun PrecisionInstrumentDial(
                 .height(36.dp)
                 .clip(CircleShape)
                 .background(pillBg)
-                .border(
-                    width = 0.75.dp,
-                    color = if (isModified) OpenFilmColors.MeterAmber.copy(alpha = 0.45f) else OpenFilmColors.SubtleRim,
-                    shape = CircleShape
-                )
                 .appleClickable(pressedScale = 0.92f) {
                     haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                     if (dialMode == DialMode.EXPOSURE) onEvChange(0f) else onWbChange(null)

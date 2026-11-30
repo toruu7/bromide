@@ -129,7 +129,6 @@ fun AccessoryDockSheet(
                         modifier = Modifier
                             .clip(CircleShape)
                             .background(OpenFilmColors.ElevatedCapsule)
-                            .border(0.75.dp, OpenFilmColors.SubtleRim, CircleShape)
                             .appleClickable(pressedScale = 0.93f) {
                                 haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                                 onResetAll()
@@ -143,13 +142,12 @@ fun AccessoryDockSheet(
 
             Spacer(Modifier.height(14.dp))
 
-            // Apple Segmented Pill Switcher: Glow & Mist | Optics & Film
+            // Apple Segmented Pill Switcher: Glow & Mist | Optics & Film (pure tonal wells, zero stroke)
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
                     .clip(CircleShape)
                     .background(OpenFilmColors.RecessedWell)
-                    .border(0.75.dp, OpenFilmColors.SubtleRim, CircleShape)
                     .padding(4.dp),
                 horizontalArrangement = Arrangement.spacedBy(4.dp)
             ) {
@@ -191,19 +189,14 @@ fun AccessoryDockSheet(
                     MistMode.entries.forEach { mode ->
                         val selected = accessories.mistMode == mode
                         val tileBg by animateColorAsState(
-                            targetValue = if (selected) OpenFilmColors.MeterAmber.copy(alpha = 0.16f) else OpenFilmColors.ElevatedCapsule,
+                            targetValue = if (selected) OpenFilmColors.MeterAmber else OpenFilmColors.ElevatedCapsule,
                             label = "mistTileBg"
-                        )
-                        val borderCol by animateColorAsState(
-                            targetValue = if (selected) OpenFilmColors.MeterAmber else OpenFilmColors.SubtleRim,
-                            label = "mistTileBorder"
                         )
                         Column(
                             modifier = Modifier
                                 .width(84.dp)
                                 .clip(OpenFilmShapes.Card)
                                 .background(tileBg)
-                                .border(if (selected) 1.3.dp else 0.75.dp, borderCol, OpenFilmShapes.Card)
                                 .appleClickable(pressedScale = 0.94f) {
                                     haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                                     onSetMistMode(mode)
@@ -213,8 +206,8 @@ fun AccessoryDockSheet(
                         ) {
                             MistGlowIcon(
                                 tint = when {
-                                    mode == MistMode.NONE && !selected -> OpenFilmColors.DimMarking
-                                    selected -> OpenFilmColors.MeterAmber
+                                    selected -> OpenFilmColors.PureBlack
+                                    mode == MistMode.NONE -> OpenFilmColors.DimMarking
                                     mode == MistMode.WHITE_MIST -> OpenFilmColors.Ivory
                                     mode == MistMode.DREAM_GLOW -> Color(0xFFFFC5A8)
                                     else -> OpenFilmColors.EngravedSilver
@@ -225,7 +218,7 @@ fun AccessoryDockSheet(
                             Text(
                                 text = if (mode == MistMode.NONE) "Off" else mode.shortBadge,
                                 style = MaterialTheme.typography.labelMedium,
-                                color = if (selected) OpenFilmColors.MeterAmber else OpenFilmColors.Ivory,
+                                color = if (selected) OpenFilmColors.PureBlack else OpenFilmColors.Ivory,
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis
                             )
@@ -343,21 +336,27 @@ fun AccessoryDockSheet(
                         ) {
                             Box(
                                 modifier = Modifier
-                                    .size(36.dp)
+                                    .size(if (selected) 38.dp else 34.dp)
                                     .clip(CircleShape)
                                     .background(
                                         if (gel == FlashGelColor.NONE) OpenFilmColors.ElevatedCapsule
                                         else Color(gel.argbHex)
-                                    )
-                                    .border(
-                                        width = if (selected) 2.2.dp else 1.dp,
-                                        color = if (selected) OpenFilmColors.Ivory else OpenFilmColors.SubtleRim,
-                                        shape = CircleShape
                                     ),
                                 contentAlignment = Alignment.Center
                             ) {
                                 if (gel == FlashGelColor.NONE) {
-                                    Text("—", style = MaterialTheme.typography.labelMedium, color = OpenFilmColors.EngravedSilver)
+                                    Text(
+                                        "—",
+                                        style = MaterialTheme.typography.labelMedium,
+                                        color = if (selected) OpenFilmColors.MeterAmber else OpenFilmColors.EngravedSilver
+                                    )
+                                } else if (selected) {
+                                    Box(
+                                        modifier = Modifier
+                                            .size(10.dp)
+                                            .clip(CircleShape)
+                                            .background(OpenFilmColors.PureBlack.copy(alpha = 0.72f))
+                                    )
                                 }
                             }
                             Spacer(Modifier.height(5.dp))
@@ -491,11 +490,10 @@ private fun OpticTile(
     onClick: () -> Unit,
     icon: @Composable (Color) -> Unit
 ) {
-    val tint = if (active) OpenFilmColors.MeterAmber else OpenFilmColors.Ivory
+    val tint = if (active) OpenFilmColors.PureBlack else OpenFilmColors.Ivory
     Surface(
         shape = OpenFilmShapes.Card,
-        color = if (active) OpenFilmColors.MeterAmber.copy(alpha = 0.16f) else OpenFilmColors.ElevatedCapsule,
-        border = BorderStroke(if (active) 1.25.dp else 0.75.dp, if (active) OpenFilmColors.MeterAmber else OpenFilmColors.SubtleRim),
+        color = if (active) OpenFilmColors.MeterAmber else OpenFilmColors.ElevatedCapsule,
         modifier = modifier
             .height(72.dp)
             .appleClickable(pressedScale = 0.94f, onClick = onClick)
@@ -510,7 +508,7 @@ private fun OpticTile(
             Text(
                 text = label,
                 style = MaterialTheme.typography.labelSmall,
-                color = if (active) OpenFilmColors.MeterAmber else OpenFilmColors.EngravedSilver,
+                color = if (active) OpenFilmColors.PureBlack else OpenFilmColors.EngravedSilver,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis
             )
@@ -528,17 +526,16 @@ private fun AccessoryTogglePill(
 ) {
     val fg = when {
         !enabled -> OpenFilmColors.DimMarking
-        active -> OpenFilmColors.MeterAmber
+        active -> OpenFilmColors.PureBlack
         else -> OpenFilmColors.Ivory
     }
     Surface(
         shape = CircleShape,
         color = when {
             !enabled -> OpenFilmColors.RecessedWell.copy(alpha = 0.5f)
-            active -> OpenFilmColors.MeterAmber.copy(alpha = 0.16f)
+            active -> OpenFilmColors.MeterAmber
             else -> OpenFilmColors.ElevatedCapsule
         },
-        border = BorderStroke(if (active) 1.25.dp else 0.75.dp, if (active) OpenFilmColors.MeterAmber else OpenFilmColors.SubtleRim),
         modifier = Modifier
             .height(42.dp)
             .appleClickable(enabled = enabled, pressedScale = 0.94f, onClick = onClick)

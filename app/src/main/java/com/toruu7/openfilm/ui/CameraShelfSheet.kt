@@ -156,7 +156,6 @@ fun CameraShelfSheet(
                         .size(36.dp)
                         .clip(CircleShape)
                         .background(OpenFilmColors.DeckSurface)
-                        .border(0.75.dp, OpenFilmColors.SubtleRim, CircleShape)
                         .appleClickable(pressedScale = 0.90f) {
                             haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                             onOpenFullOptics()
@@ -214,11 +213,6 @@ fun CameraShelfSheet(
                             .fillMaxWidth()
                             .clip(OpenFilmShapes.Tile)
                             .background(if (isSelected) OpenFilmColors.DeckSurface else Color.Transparent)
-                            .border(
-                                width = if (isSelected) 1.dp else 0.dp,
-                                color = if (isSelected) OpenFilmColors.MeterAmber.copy(alpha = 0.65f) else Color.Transparent,
-                                shape = OpenFilmShapes.Tile
-                            )
                             .appleClickable(pressedScale = 0.92f) {
                                 haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                                 onSelect(cam)
@@ -244,11 +238,9 @@ fun CameraShelfSheet(
                 }
             }
 
-            Spacer(Modifier.height(10.dp))
-            HorizontalDivider(thickness = 0.5.dp, color = OpenFilmColors.Hairline)
-            Spacer(Modifier.height(12.dp))
+            Spacer(Modifier.height(14.dp))
 
-            // Bottom Circular Glossy Lens & Accessory Rail (EXACT Ref 3 middle panel bottom!)
+            // Bottom Circular Lens & Accessory Rail — Apple tonal circles, zero artificial outline borders!
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -323,7 +315,7 @@ fun CameraShelfSheet(
                         .background(OpenFilmColors.DimMarking)
                 )
 
-                // Warm Glowing Light Leak Orb (matching Ref 3's signature orange "10" orb!)
+                // Warm Glowing Light Leak Orb (clean radial glow, zero outline stroke)
                 Column(
                     horizontalAlignment = Alignment.CenterHorizontally,
                     modifier = Modifier.appleClickable(pressedScale = 0.90f) {
@@ -337,15 +329,10 @@ fun CameraShelfSheet(
                             .clip(CircleShape)
                             .background(
                                 if (accessories.lightLeakEnabled) {
-                                    Brush.radialGradient(listOf(Color(0xFFFF7A18), Color(0xFF8C2D08), Color(0xFF1A0A04)))
+                                    Brush.radialGradient(listOf(Color(0xFFFF8826), Color(0xFFB33B0A), Color(0xFF2B1006)))
                                 } else {
-                                    Brush.radialGradient(listOf(Color(0xFF28282C), Color(0xFF121215)))
+                                    Brush.radialGradient(listOf(Color(0xFF28282C), Color(0xFF1A1A1D)))
                                 }
-                            )
-                            .border(
-                                width = if (accessories.lightLeakEnabled) 1.4.dp else 0.75.dp,
-                                color = if (accessories.lightLeakEnabled) Color(0xFFFF9840) else OpenFilmColors.SubtleRim,
-                                shape = CircleShape
                             ),
                         contentAlignment = Alignment.Center
                     ) {
@@ -363,7 +350,7 @@ fun CameraShelfSheet(
                     )
                 }
 
-                // Vintage Date Stamp Circle "31" (exact Ref 3!)
+                // Vintage Date Stamp Circle "31"
                 Column(
                     horizontalAlignment = Alignment.CenterHorizontally,
                     modifier = Modifier.appleClickable(pressedScale = 0.90f) {
@@ -375,18 +362,13 @@ fun CameraShelfSheet(
                         modifier = Modifier
                             .size(44.dp)
                             .clip(CircleShape)
-                            .background(if (accessories.timestampEnabled) OpenFilmColors.ElevatedCapsule else OpenFilmColors.DeckSurface)
-                            .border(
-                                width = if (accessories.timestampEnabled) 1.3.dp else 0.75.dp,
-                                color = if (accessories.timestampEnabled) OpenFilmColors.MeterAmber else OpenFilmColors.SubtleRim,
-                                shape = CircleShape
-                            ),
+                            .background(if (accessories.timestampEnabled) OpenFilmColors.MeterAmber else OpenFilmColors.DeckSurface),
                         contentAlignment = Alignment.Center
                     ) {
                         Text(
                             text = "31",
                             style = MaterialTheme.typography.labelMedium,
-                            color = if (accessories.timestampEnabled) OpenFilmColors.MeterAmber else OpenFilmColors.EngravedSilver
+                            color = if (accessories.timestampEnabled) OpenFilmColors.PureBlack else OpenFilmColors.EngravedSilver
                         )
                     }
                     Spacer(Modifier.height(4.dp))
@@ -409,26 +391,21 @@ fun CameraShelfSheet(
                         modifier = Modifier
                             .size(44.dp)
                             .clip(CircleShape)
-                            .background(if (accessories.borderEnabled) OpenFilmColors.ElevatedCapsule else OpenFilmColors.DeckSurface)
-                            .border(
-                                width = if (accessories.borderEnabled) 1.3.dp else 0.75.dp,
-                                color = if (accessories.borderEnabled) OpenFilmColors.MeterAmber else OpenFilmColors.SubtleRim,
-                                shape = CircleShape
-                            ),
+                            .background(if (accessories.borderEnabled) OpenFilmColors.MeterAmber else OpenFilmColors.DeckSurface),
                         contentAlignment = Alignment.Center
                     ) {
                         Box(
                             modifier = Modifier
                                 .size(width = 16.dp, height = 20.dp)
-                                .border(
-                                    width = 1.6.dp,
-                                    color = if (accessories.borderEnabled) OpenFilmColors.MeterAmber else OpenFilmColors.DimMarking,
-                                    shape = androidx.compose.foundation.shape.RoundedCornerShape(2.dp)
-                                )
-                                .padding(top = 2.dp, start = 2.dp, end = 2.dp, bottom = 5.dp)
+                                .clip(androidx.compose.foundation.shape.RoundedCornerShape(3.dp))
                                 .background(
-                                    if (accessories.borderEnabled) OpenFilmColors.MeterAmber.copy(alpha = 0.35f)
-                                    else Color.Transparent
+                                    if (accessories.borderEnabled) OpenFilmColors.PureBlack.copy(alpha = 0.82f)
+                                    else OpenFilmColors.EngravedSilver.copy(alpha = 0.45f)
+                                )
+                                .padding(top = 2.5.dp, start = 2.5.dp, end = 2.5.dp, bottom = 5.5.dp)
+                                .background(
+                                    if (accessories.borderEnabled) OpenFilmColors.MeterAmber
+                                    else OpenFilmColors.DeckSurface
                                 )
                         )
                     }
@@ -443,7 +420,7 @@ fun CameraShelfSheet(
 
             Spacer(Modifier.height(14.dp))
 
-            // Centered Circular Down-Chevron Dismiss Button (Ref 3!)
+            // Centered Circular Down-Chevron Dismiss Button
             Box(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -455,7 +432,6 @@ fun CameraShelfSheet(
                         .size(42.dp)
                         .clip(CircleShape)
                         .background(OpenFilmColors.DeckSurface)
-                        .border(0.75.dp, OpenFilmColors.SubtleRim, CircleShape)
                         .appleClickable(pressedScale = 0.90f, onClick = onDismiss),
                     contentAlignment = Alignment.Center
                 ) {
@@ -484,14 +460,9 @@ private fun CircularGlassOrb(
                 .clip(CircleShape)
                 .background(
                     Brush.radialGradient(
-                        if (active) listOf(ringTint.copy(alpha = 0.34f), Color(0xFF1A1A1E))
-                        else listOf(Color(0xFF28282D), Color(0xFF121215))
+                        if (active) listOf(ringTint.copy(alpha = 0.34f), ringTint.copy(alpha = 0.14f))
+                        else listOf(Color(0xFF28282C), Color(0xFF1A1A1D))
                     )
-                )
-                .border(
-                    width = if (active) 1.4.dp else 0.75.dp,
-                    color = if (active) ringTint else OpenFilmColors.SubtleRim,
-                    shape = CircleShape
                 ),
             contentAlignment = Alignment.Center
         ) {
@@ -523,7 +494,6 @@ private fun FamilyFilterTab(
     Surface(
         shape = CircleShape,
         color = bg,
-        border = if (!selected) BorderStroke(0.75.dp, OpenFilmColors.SubtleRim) else null,
         modifier = Modifier
             .height(32.dp)
             .appleClickable(pressedScale = 0.94f, onClick = onClick)

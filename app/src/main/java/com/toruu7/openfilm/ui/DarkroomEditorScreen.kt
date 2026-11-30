@@ -331,7 +331,6 @@ fun DarkroomEditorOverlay(
                     modifier = Modifier
                         .clip(CircleShape)
                         .background(OpenFilmColors.GlassBackdrop)
-                        .border(0.75.dp, OpenFilmColors.GlassRim, CircleShape)
                         .padding(horizontal = 14.dp, vertical = 5.dp)
                 ) {
                     Text("ORIGINAL", style = MaterialTheme.typography.labelSmall, color = OpenFilmColors.Ivory)
@@ -352,7 +351,6 @@ fun DarkroomEditorOverlay(
                         modifier = Modifier
                             .clip(CircleShape)
                             .background(OpenFilmColors.GlassBackdrop)
-                            .border(0.75.dp, OpenFilmColors.GlassRim, CircleShape)
                             .padding(horizontal = 14.dp, vertical = 6.dp)
                     ) {
                         Text(msg, style = MaterialTheme.typography.labelMedium, color = OpenFilmColors.Ivory)
@@ -360,7 +358,7 @@ fun DarkroomEditorOverlay(
                 }
             }
 
-            // Floating Bottom-Left: Small Rounded Original Thumbnail (Hold to Compare — EXACT Ref 4!)
+            // Floating Bottom-Left: Small Rounded Original Thumbnail (Hold to Compare — pure borderless crop!)
             sourcePreview?.let { orig ->
                 Box(
                     modifier = Modifier
@@ -368,11 +366,6 @@ fun DarkroomEditorOverlay(
                         .padding(start = 16.dp, bottom = 14.dp)
                         .size(40.dp)
                         .clip(RoundedCornerShape(8.dp))
-                        .border(
-                            width = if (holdingOriginal) 1.5.dp else 0.75.dp,
-                            color = if (holdingOriginal) OpenFilmColors.MeterAmber else Color.White.copy(alpha = 0.35f),
-                            shape = RoundedCornerShape(8.dp)
-                        )
                         .pointerInput(Unit) {
                             while (true) {
                                 awaitPointerEventScope {
@@ -393,7 +386,7 @@ fun DarkroomEditorOverlay(
                 }
             }
 
-            // Floating Bottom-Right: Liit Edit Layers Stack + Count Badge (EXACT Ref 4!)
+            // Floating Bottom-Right: Liit Edit Layers Stack + Count Badge
             Row(
                 modifier = Modifier
                     .align(Alignment.BottomEnd)
@@ -410,7 +403,6 @@ fun DarkroomEditorOverlay(
                         modifier = Modifier
                             .clip(CircleShape)
                             .background(OpenFilmColors.GlassBackdrop)
-                            .border(0.75.dp, OpenFilmColors.GlassRim, CircleShape)
                             .appleClickable(pressedScale = 0.92f) {
                                 haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                                 adjustments = DarkroomAdjustments.NEUTRAL
@@ -984,12 +976,7 @@ private fun LiitSquareToolTile(
             modifier = Modifier
                 .size(60.dp)
                 .clip(RoundedCornerShape(12.dp))
-                .background(if (active) Color(0xFF26262B) else Color(0xFF17171A))
-                .border(
-                    width = if (active) 1.25.dp else 0.6.dp,
-                    color = if (active) OpenFilmColors.MeterAmber else Color(0xFF28282D),
-                    shape = RoundedCornerShape(12.dp)
-                ),
+                .background(if (active) OpenFilmColors.ElevatedCapsule else Color(0xFF18181A)),
             contentAlignment = Alignment.Center
         ) {
             icon(if (active) OpenFilmColors.MeterAmber else OpenFilmColors.Ivory)
@@ -1028,11 +1015,6 @@ private fun CompactFilterChip(
             .height(36.dp)
             .clip(CircleShape)
             .background(if (selected) OpenFilmColors.Ivory else OpenFilmColors.DeckSurface)
-            .border(
-                width = if (selected) 0.dp else 0.75.dp,
-                color = if (selected) Color.Transparent else OpenFilmColors.SubtleRim,
-                shape = CircleShape
-            )
             .appleClickable(pressedScale = 0.94f, onClick = onClick)
             .padding(start = 6.dp, end = 12.dp),
         verticalAlignment = Alignment.CenterVertically,
@@ -1043,7 +1025,6 @@ private fun CompactFilterChip(
                 .size(22.dp)
                 .clip(CircleShape)
                 .background(Brush.linearGradient(listOf(primary, secondary)))
-                .border(0.75.dp, OpenFilmColors.GlassRim, CircleShape)
         )
         Text(
             text = title,
@@ -1074,7 +1055,6 @@ private fun DarkroomOptionPill(
             .height(32.dp)
             .clip(CircleShape)
             .background(bg)
-            .border(if (selected) 0.dp else 0.75.dp, if (selected) Color.Transparent else OpenFilmColors.SubtleRim, CircleShape)
             .appleClickable(pressedScale = 0.93f, onClick = onClick)
             .padding(horizontal = 12.dp),
         verticalAlignment = Alignment.CenterVertically,
