@@ -789,9 +789,8 @@ class Camera2CaptureEngine(
         }
 
         applyExposureCompensation(builder, chars, currentEvBias)
-        val zoom = activeLens?.zoomRatioForLogical ?: 1.0f
-        if (zoom != 1.0f) {
-            applyZoomRatio(builder, chars, zoom)
+        if (activeLens?.physicalCameraId == null) {
+            applyZoomRatio(builder, chars, activeLens?.zoomRatioForLogical ?: 1.0f)
         }
         return builder
     }

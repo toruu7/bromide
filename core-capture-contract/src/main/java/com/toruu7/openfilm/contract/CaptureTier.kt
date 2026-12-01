@@ -39,7 +39,8 @@ enum class LensRole(val label: String, val sortOrder: Int) {
     ULTRAWIDE("0.6x", 0),
     MAIN_WIDE("1x", 1),
     TELEPHOTO("3x", 2),
-    FRONT("SELFIE", 3)
+    SUPER_TELEPHOTO("5x", 3),
+    FRONT("SELFIE", 4)
 }
 
 @Serializable

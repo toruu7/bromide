@@ -319,7 +319,8 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
     suspend fun deleteSavedPhotos(uris: List<Uri>): IntentSender? = withContext(Dispatchers.IO) {
         if (uris.isEmpty()) return@withContext null
         val uriSet = uris.toSet()
-        // Always evict matching live session items & proxy files immediately
+        // Always evict matching live session items, proxy files, and Film Roll LruCache entries immediately
+        FilmRollBitmapCache.evictUris(uriSet)
         renderQueue.removeItemsByUris(uriSet)
 
         val needsSystemConsent = mutableListOf<Uri>()
@@ -577,18 +578,18 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
         val classicPrimes = if (isFront) {
             listOf(28, 35, 50)
         } else {
-            listOf(28, 35, 50, 85, 105, 135)
+            listOf(28, 35, 50, 85, 105, 135, 200, 300)
         }
 
         val options = mutableListOf<FocalLengthOption>()
-        // 1. Add all real physical optical lenses
+        // 1. Add all real physical optical lenses (dynamically labeled 0.5x / 0.6x / 1x / 2x / 3x / 5x / 10x)
         for (lens in pool) {
             options += FocalLengthOption(
                 focalMm = lens.equivalentFocalLengthMm,
                 physicalRole = lens.role,
                 physicalFocalMm = lens.equivalentFocalLengthMm,
                 isNativeOptical = true,
-                subLabel = if (isFront) "1x" else lens.role.label
+                subLabel = if (isFront) "1x" else lens.opticalZoomLabel
             )
         }
         // 2. Add classic prime digital frame-line crops (skip if within 3mm of a real optical lens)

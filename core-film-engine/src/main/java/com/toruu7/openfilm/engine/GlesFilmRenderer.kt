@@ -77,6 +77,19 @@ class GlesFilmRenderer(
 
     private val lutCacheDir = File(context.cacheDir, "lut_bin_cache").apply { mkdirs() }
     private val lutMemCache = LinkedHashMap<String, ParsedLut3D>(10, 0.75f, true)
+    private val uniformLocCache = HashMap<Int, HashMap<String, Int>>(8)
+
+    // Reusable GPU caches for interactive Darkroom scrubbing (owned by this EGL context, freed in close())
+    private var cachedSrcKey: String? = null
+    private var cachedSrcTexId: Int = 0
+    private var cachedLutRef: ParsedLut3D? = null
+    private var cachedLutTexId: Int = 0
+    private var cachedReadbackBuf: ByteBuffer? = null
+    private data class TargetKey(val w: Int, val h: Int, val fp16: Boolean)
+    private val targetPool = HashMap<TargetKey, ArrayDeque<RenderTarget>>()
+    private var pooledTargetCount: Int = 0
+    private val maxPooledTargets = 20
+    private val maxPooledEdge = 1800
 
     fun ensureInitialized(): GpuCapabilityInfo {
         if (initialized) {
@@ -116,7 +129,7 @@ class GlesFilmRenderer(
         val src1 = loadStagingTexture(primary)
         val src2 = secondExposure?.let { loadStagingTexture(it) }
         val lut = loadLut(look)
-        val lutTex = uploadLut3DTexture(lut)
+        val lutTex = acquireCachedLut3DTexture(lut)
 
         val (outW, outH, aspectCrop) = computeOutputDimensionsAndCrop(
             srcW = src1.width,
@@ -128,9 +141,9 @@ class GlesFilmRenderer(
         )
 
         val useFp16 = caps.supportsRgba16fFbo
-        val texA = createRenderTarget(outW, outH, useFp16)
-        val texB = createRenderTarget(outW, outH, useFp16)
-        val finalTarget = createRenderTarget(outW, outH, fp16 = false)
+        val texA = acquireRenderTarget(outW, outH, useFp16)
+        val texB = acquireRenderTarget(outW, outH, useFp16)
+        val finalTarget = acquireRenderTarget(outW, outH, fp16 = false)
 
         // Resolve combined Mist / Optical Glow (in-camera filter overrides look default)
         val effectiveMistMode = if (normAcc.mistMode != MistMode.NONE) normAcc.mistMode else look.defaultMistMode
@@ -145,7 +158,7 @@ class GlesFilmRenderer(
         val effectiveDust = maxOf(look.defaultDustIntensity, normAcc.dustScratchesIntensity).coerceIn(0f, 1f)
 
         val starTarget = if (normAcc.starEnabled) {
-            createRenderTarget(maxOf(16, outW / 4), maxOf(16, outH / 4), useFp16)
+            acquireRenderTarget(maxOf(16, outW / 4), maxOf(16, outH / 4), useFp16)
         } else null
         var halationResultTarget: RenderTarget? = null
         var glowResultTarget: RenderTarget? = null
@@ -345,13 +358,12 @@ class GlesFilmRenderer(
             GLES30.glBindVertexArray(0)
             deleteTexture(src1.texId)
             src2?.let { deleteTexture(it.texId) }
-            deleteTexture(lutTex)
-            deleteRenderTarget(texA)
-            deleteRenderTarget(texB)
-            deleteRenderTarget(finalTarget)
-            halationResultTarget?.let { deleteRenderTarget(it) }
-            glowResultTarget?.let { deleteRenderTarget(it) }
-            starTarget?.let { deleteRenderTarget(it) }
+            releaseRenderTarget(texA)
+            releaseRenderTarget(texB)
+            releaseRenderTarget(finalTarget)
+            halationResultTarget?.let { releaseRenderTarget(it) }
+            glowResultTarget?.let { releaseRenderTarget(it) }
+            starTarget?.let { releaseRenderTarget(it) }
         }
     }
 
@@ -373,7 +385,7 @@ class GlesFilmRenderer(
         val outW = ((sourceBitmap.width * scale).roundToInt() and 1.inv()).coerceAtLeast(16)
         val outH = ((sourceBitmap.height * scale).roundToInt() and 1.inv()).coerceAtLeast(16)
 
-        val srcTexId = uploadBitmapTexture(sourceBitmap)
+        val srcTexId = acquireCachedDarkroomSourceTexture(sourceBitmap)
         val selectedLook = adjustments.filterId?.let { BuiltInCameraCatalog.looks[it] }
         val customLutFile = adjustments.customLutPath?.let { File(it) }?.takeIf { it.exists() }
         val parsedLut: ParsedLut3D? = when {
@@ -381,13 +393,13 @@ class GlesFilmRenderer(
             selectedLook != null -> loadLut(selectedLook)
             else -> null
         }
-        val lutTexId = if (parsedLut != null) uploadLut3DTexture(parsedLut) else 0
+        val lutTexId = if (parsedLut != null) acquireCachedLut3DTexture(parsedLut) else 0
         val hasLut = parsedLut != null && adjustments.filterIntensity > 0.001f
 
         val useFp16 = caps.supportsRgba16fFbo
-        val texA = createRenderTarget(outW, outH, useFp16)
-        val texB = createRenderTarget(outW, outH, useFp16)
-        val finalTarget = createRenderTarget(outW, outH, fp16 = false)
+        val texA = acquireRenderTarget(outW, outH, useFp16)
+        val texB = acquireRenderTarget(outW, outH, useFp16)
+        val finalTarget = acquireRenderTarget(outW, outH, fp16 = false)
 
         // Resolve Mist Glow (explicit mistMode, or default Black Mist 1/4 when Glow slider > 0, or selected look's default mist scaled by filterIntensity)
         val effectiveMist = when {
@@ -576,13 +588,11 @@ class GlesFilmRenderer(
         } finally {
             GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, 0)
             GLES30.glBindVertexArray(0)
-            deleteTexture(srcTexId)
-            if (lutTexId != 0) deleteTexture(lutTexId)
-            deleteRenderTarget(texA)
-            deleteRenderTarget(texB)
-            deleteRenderTarget(finalTarget)
-            halationTarget?.let { deleteRenderTarget(it) }
-            glowTarget?.let { deleteRenderTarget(it) }
+            releaseRenderTarget(texA)
+            releaseRenderTarget(texB)
+            releaseRenderTarget(finalTarget)
+            halationTarget?.let { releaseRenderTarget(it) }
+            glowTarget?.let { releaseRenderTarget(it) }
         }
     }
 
@@ -625,12 +635,12 @@ class GlesFilmRenderer(
         var mw = maxOf(16, baseW / 2)
         var mh = maxOf(16, baseH / 2)
         for (i in 0 until clampedLevels) {
-            mipTargets += createRenderTarget(mw, mh, useFp16)
+            mipTargets += acquireRenderTarget(mw, mh, useFp16)
             mw = maxOf(8, mw / 2)
             mh = maxOf(8, mh / 2)
         }
         val upTargets = List(mipTargets.size - 1) { idx ->
-            createRenderTarget(mipTargets[idx].width, mipTargets[idx].height, useFp16)
+            acquireRenderTarget(mipTargets[idx].width, mipTargets[idx].height, useFp16)
         }
         try {
             // Bright extract -> mip[0]
@@ -678,14 +688,14 @@ class GlesFilmRenderer(
                 currentSrc = dst
             }
 
-            // Return upTargets[0] to caller; delete all intermediate targets
-            for (i in 1 until upTargets.size) deleteRenderTarget(upTargets[i])
+            // Return upTargets[0] to caller; release all intermediate targets back to pool
+            for (i in 1 until upTargets.size) releaseRenderTarget(upTargets[i])
             return upTargets[0]
         } catch (t: Throwable) {
-            upTargets.forEach { deleteRenderTarget(it) }
+            upTargets.forEach { releaseRenderTarget(it) }
             throw t
         } finally {
-            mipTargets.forEach { deleteRenderTarget(it) }
+            mipTargets.forEach { releaseRenderTarget(it) }
         }
     }
 
@@ -996,7 +1006,8 @@ class GlesFilmRenderer(
 
     private fun loadLut(look: LookManifest): ParsedLut3D {
         lutMemCache[look.id]?.let { return it }
-        val parsed = CubeLutParser.parseOrLoadCached(lutCacheDir, look.id) {
+        val cacheKey = if (look.lutAssetPath.endsWith(".lut5", ignoreCase = true)) look.lutAssetPath else look.id
+        val parsed = CubeLutParser.parseOrLoadCached(lutCacheDir, cacheKey) {
             context.assets.open(look.lutAssetPath)
         }
         if (lutMemCache.size >= 10) {
@@ -1011,7 +1022,7 @@ class GlesFilmRenderer(
         val key = "custom:${file.absolutePath}:${file.lastModified()}"
         lutMemCache[key]?.let { return it }
         val parsed = runCatching {
-            BufferedInputStream(FileInputStream(file)).use { CubeLutParser.parseCube(it, file.name) }
+            BufferedInputStream(FileInputStream(file)).use { CubeLutParser.parseStream(it, file.name) }
         }.onFailure { Log.w(TAG, "Failed to parse custom .cube LUT ${file.name}", it) }.getOrNull() ?: return null
         if (lutMemCache.size >= 10) {
             val eldest = lutMemCache.keys.firstOrNull()
@@ -1019,6 +1030,35 @@ class GlesFilmRenderer(
         }
         lutMemCache[key] = parsed
         return parsed
+    }
+
+    private fun acquireCachedDarkroomSourceTexture(bitmap: Bitmap): Int {
+        val key = "${System.identityHashCode(bitmap)}:${bitmap.generationId}:${bitmap.width}x${bitmap.height}"
+        if (cachedSrcKey == key && cachedSrcTexId != 0) {
+            return cachedSrcTexId
+        }
+        if (cachedSrcTexId != 0) {
+            deleteTexture(cachedSrcTexId)
+            cachedSrcTexId = 0
+        }
+        val uploaded = uploadBitmapTexture(bitmap)
+        cachedSrcKey = key
+        cachedSrcTexId = uploaded
+        return uploaded
+    }
+
+    private fun acquireCachedLut3DTexture(lut: ParsedLut3D): Int {
+        if (cachedLutRef === lut && cachedLutTexId != 0) {
+            return cachedLutTexId
+        }
+        if (cachedLutTexId != 0) {
+            deleteTexture(cachedLutTexId)
+            cachedLutTexId = 0
+        }
+        val uploaded = uploadLut3DTexture(lut)
+        cachedLutRef = lut
+        cachedLutTexId = uploaded
+        return uploaded
     }
 
     private fun uploadBitmapTexture(bitmap: Bitmap): Int {
@@ -1066,7 +1106,39 @@ class GlesFilmRenderer(
         return tex[0]
     }
 
-    private data class RenderTarget(val fboId: Int, val texId: Int, val width: Int, val height: Int)
+    private data class RenderTarget(val fboId: Int, val texId: Int, val width: Int, val height: Int, val fp16: Boolean)
+
+    private fun acquireRenderTarget(w: Int, h: Int, fp16: Boolean): RenderTarget {
+        if (maxOf(w, h) <= maxPooledEdge) {
+            val key = TargetKey(w, h, fp16)
+            val bucket = targetPool[key]
+            if (bucket != null && bucket.isNotEmpty()) {
+                pooledTargetCount--
+                return bucket.removeLast()
+            }
+        }
+        return createRenderTarget(w, h, fp16)
+    }
+
+    private fun releaseRenderTarget(t: RenderTarget) {
+        if (maxOf(t.width, t.height) <= maxPooledEdge && pooledTargetCount < maxPooledTargets) {
+            val key = TargetKey(t.width, t.height, t.fp16)
+            targetPool.getOrPut(key) { ArrayDeque() }.addLast(t)
+            pooledTargetCount++
+        } else {
+            deleteRenderTarget(t)
+        }
+    }
+
+    private fun clearRenderTargetPool() {
+        for (bucket in targetPool.values) {
+            while (bucket.isNotEmpty()) {
+                deleteRenderTarget(bucket.removeLast())
+            }
+        }
+        targetPool.clear()
+        pooledTargetCount = 0
+    }
 
     private fun createRenderTarget(w: Int, h: Int, fp16: Boolean): RenderTarget {
         val tex = IntArray(1)
@@ -1102,13 +1174,27 @@ class GlesFilmRenderer(
             Log.e(TAG, "Incomplete FBO status=0x${status.toString(16)} (${w}x$h fp16=$fp16)")
         }
         GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, 0)
-        return RenderTarget(fbo[0], tex[0], w, h)
+        return RenderTarget(fbo[0], tex[0], w, h, fp16)
     }
 
     private fun readFramebufferToBitmap(target: RenderTarget): Bitmap {
         GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, target.fboId)
         val rowBytes = target.width * 4
-        val buf = ByteBuffer.allocateDirect(rowBytes * target.height).order(ByteOrder.nativeOrder())
+        val neededBytes = rowBytes * target.height
+        val buf = if (maxOf(target.width, target.height) <= maxPooledEdge) {
+            val existing = cachedReadbackBuf
+            if (existing != null && existing.capacity() >= neededBytes) {
+                existing.clear()
+                existing.limit(neededBytes)
+                existing
+            } else {
+                ByteBuffer.allocateDirect(neededBytes).order(ByteOrder.nativeOrder()).also {
+                    cachedReadbackBuf = it
+                }
+            }
+        } else {
+            ByteBuffer.allocateDirect(neededBytes).order(ByteOrder.nativeOrder())
+        }
         GLES30.glPixelStorei(GLES30.GL_PACK_ALIGNMENT, 1)
         GLES30.glReadPixels(0, 0, target.width, target.height, GLES30.GL_RGBA, GLES30.GL_UNSIGNED_BYTE, buf)
 
@@ -1169,42 +1255,47 @@ class GlesFilmRenderer(
         GLES30.glDrawArrays(GLES30.GL_TRIANGLES, 0, 3)
     }
 
+    private fun getUniformLoc(prog: Int, name: String): Int {
+        val map = uniformLocCache.getOrPut(prog) { HashMap(32) }
+        return map.getOrPut(name) { GLES30.glGetUniformLocation(prog, name) }
+    }
+
     private fun bindTex2D(unit: Int, texId: Int, prog: Int, name: String) {
         GLES30.glActiveTexture(GLES30.GL_TEXTURE0 + unit)
         GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, texId)
-        val loc = GLES30.glGetUniformLocation(prog, name)
+        val loc = getUniformLoc(prog, name)
         if (loc >= 0) GLES30.glUniform1i(loc, unit)
     }
 
     private fun bindTex3D(unit: Int, texId: Int, prog: Int, name: String) {
         GLES30.glActiveTexture(GLES30.GL_TEXTURE0 + unit)
         GLES30.glBindTexture(GLES30.GL_TEXTURE_3D, texId)
-        val loc = GLES30.glGetUniformLocation(prog, name)
+        val loc = getUniformLoc(prog, name)
         if (loc >= 0) GLES30.glUniform1i(loc, unit)
     }
 
     private fun setUniform1i(prog: Int, name: String, v: Int) {
-        val loc = GLES30.glGetUniformLocation(prog, name)
+        val loc = getUniformLoc(prog, name)
         if (loc >= 0) GLES30.glUniform1i(loc, v)
     }
 
     private fun setUniform1f(prog: Int, name: String, v: Float) {
-        val loc = GLES30.glGetUniformLocation(prog, name)
+        val loc = getUniformLoc(prog, name)
         if (loc >= 0) GLES30.glUniform1f(loc, v)
     }
 
     private fun setUniform2f(prog: Int, name: String, a: Float, b: Float) {
-        val loc = GLES30.glGetUniformLocation(prog, name)
+        val loc = getUniformLoc(prog, name)
         if (loc >= 0) GLES30.glUniform2f(loc, a, b)
     }
 
     private fun setUniform3f(prog: Int, name: String, a: Float, b: Float, c: Float) {
-        val loc = GLES30.glGetUniformLocation(prog, name)
+        val loc = getUniformLoc(prog, name)
         if (loc >= 0) GLES30.glUniform3f(loc, a, b, c)
     }
 
     private fun setUniform4f(prog: Int, name: String, a: Float, b: Float, c: Float, d: Float) {
-        val loc = GLES30.glGetUniformLocation(prog, name)
+        val loc = getUniformLoc(prog, name)
         if (loc >= 0) GLES30.glUniform4f(loc, a, b, c, d)
     }
 
@@ -1252,6 +1343,19 @@ class GlesFilmRenderer(
 
     override fun close() {
         if (initialized) {
+            clearRenderTargetPool()
+            if (cachedSrcTexId != 0) {
+                deleteTexture(cachedSrcTexId)
+                cachedSrcTexId = 0
+                cachedSrcKey = null
+            }
+            if (cachedLutTexId != 0) {
+                deleteTexture(cachedLutTexId)
+                cachedLutTexId = 0
+                cachedLutRef = null
+            }
+            cachedReadbackBuf = null
+            uniformLocCache.clear()
             listOf(progIdt, progOptics, progBright, progKawaseDown, progKawaseUp, progStar, progFinish)
                 .filter { it != 0 }.forEach { GLES30.glDeleteProgram(it) }
             deleteTexture(dummyTex)

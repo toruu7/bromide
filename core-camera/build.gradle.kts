@@ -13,15 +13,14 @@ android {
         minSdk = 30
 
         ndk {
-            abiFilters += listOf("arm64-v8a")
+            abiFilters += listOf("arm64-v8a", "armeabi-v7a", "x86_64")
         }
 
         externalNativeBuild {
             cmake {
                 cppFlags += listOf("-std=c++20", "-O3", "-fno-exceptions", "-fno-rtti")
                 arguments += listOf(
-                    "-DANDROID_STL=c++_static",
-                    "-DCMAKE_SHARED_LINKER_FLAGS=-Wl,-z,max-page-size=16384"
+                    "-DANDROID_STL=c++_static"
                 )
             }
         }

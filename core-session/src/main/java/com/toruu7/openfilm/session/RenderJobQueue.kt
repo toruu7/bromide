@@ -121,6 +121,7 @@ class RenderJobQueue(
     }
 
     fun prewarmLook(look: LookManifest) {
+        if (look.lutAssetPath.endsWith(".lut5", ignoreCase = true)) return
         ioScope.launch {
             runCatching {
                 CubeLutParser.parseOrLoadCached(lutCacheDir, look.id) {

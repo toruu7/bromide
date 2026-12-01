@@ -33,21 +33,100 @@ data class ValidationIssue(
  */
 object CubeLutParser {
     private const val MAX_LUT_SIZE = 65
-    private const val BINARY_CACHE_MAGIC = 0x3454554C // "LUT4" (bumped after v2 filmic dye-matrix LUT upgrade)
+    private const val BINARY_CACHE_MAGIC = 0x3454554C // "LUT4" (legacy float32 disk cache)
+    private const val BINARY_LUT5_MAGIC = 0x3554554C  // "LUT5" (compact 16-bit fixed-point RGB in [0..2.0], ~4x smaller & instant load)
+    private const val LUT5_MAX_VALUE = 2.0f
 
     fun parseOrLoadCached(
         cacheDir: File,
         cacheKey: String,
         streamProvider: () -> InputStream
     ): ParsedLut3D {
+        // Fast path for pre-compiled binary .lut5 assets: direct ~1 ms decode with zero disk cache duplication!
+        if (cacheKey.endsWith(".lut5", ignoreCase = true)) {
+            return streamProvider().use { parseStream(it, cacheKey) }
+        }
         val safeKey = cacheKey.replace(Regex("[^a-zA-Z0-9._-]"), "_")
         val cacheFile = File(cacheDir, "$safeKey.lut3bin")
         if (cacheFile.exists() && cacheFile.length() > 16) {
             readBinaryCache(cacheFile)?.let { return it }
         }
-        val parsed = streamProvider().use { parseCube(it, cacheKey) }
+        val parsed = streamProvider().use { parseStream(it, cacheKey) }
         runCatching { writeBinaryCache(cacheFile, parsed) }
         return parsed
+    }
+
+    /**
+     * Auto-detects compact binary LUT5 vs ASCII .cube streams.
+     */
+    fun parseStream(input: InputStream, sourceName: String): ParsedLut3D {
+        val bis = if (input is BufferedInputStream) input else BufferedInputStream(input, 16 * 1024)
+        bis.mark(8)
+        val hdr = ByteArray(4)
+        val read = bis.read(hdr)
+        bis.reset()
+        if (read == 4) {
+            val magic = ByteBuffer.wrap(hdr).order(ByteOrder.LITTLE_ENDIAN).int
+            if (magic == BINARY_LUT5_MAGIC) {
+                return parseBinaryLut5(bis, sourceName)
+            }
+        }
+        return parseCube(bis, sourceName)
+    }
+
+    fun encodeBinaryLut5(lut: ParsedLut3D): ByteArray {
+        val entries = lut.size * lut.size * lut.size
+        val bb = ByteBuffer.allocate(16 + entries * 6).order(ByteOrder.LITTLE_ENDIAN)
+        bb.putInt(BINARY_LUT5_MAGIC)
+        bb.putInt(lut.size)
+        bb.putFloat(lut.domainMin[0])
+        bb.putFloat(lut.domainMax[0])
+        val scale = 65535.0f / LUT5_MAX_VALUE
+        var idx = 0
+        for (i in 0 until entries) {
+            val r = (lut.rgbaFloats[idx].coerceIn(0f, LUT5_MAX_VALUE) * scale + 0.5f).toInt().coerceIn(0, 65535)
+            val g = (lut.rgbaFloats[idx + 1].coerceIn(0f, LUT5_MAX_VALUE) * scale + 0.5f).toInt().coerceIn(0, 65535)
+            val b = (lut.rgbaFloats[idx + 2].coerceIn(0f, LUT5_MAX_VALUE) * scale + 0.5f).toInt().coerceIn(0, 65535)
+            idx += 4
+            bb.putShort(r.toShort())
+            bb.putShort(g.toShort())
+            bb.putShort(b.toShort())
+        }
+        return bb.array()
+    }
+
+    private fun parseBinaryLut5(input: InputStream, sourceName: String): ParsedLut3D {
+        val bytes = input.readBytes()
+        require(bytes.size >= 16) { "$sourceName truncated LUT5 header" }
+        val bb = ByteBuffer.wrap(bytes).order(ByteOrder.LITTLE_ENDIAN)
+        val magic = bb.int
+        require(magic == BINARY_LUT5_MAGIC) { "$sourceName invalid LUT5 magic" }
+        val size = bb.int
+        require(size in 2..MAX_LUT_SIZE) { "$sourceName LUT5 size=$size out of range [2..$MAX_LUT_SIZE]" }
+        val dMin = bb.float
+        val dMax = bb.float
+        val entries = size * size * size
+        require(bytes.size == 16 + entries * 6) {
+            "$sourceName LUT5 length mismatch: expected ${16 + entries * 6}, got ${bytes.size}"
+        }
+        val invScale = LUT5_MAX_VALUE / 65535.0f
+        val floats = FloatArray(entries * 4)
+        var outIdx = 0
+        for (i in 0 until entries) {
+            val r = bb.short.toInt() and 0xFFFF
+            val g = bb.short.toInt() and 0xFFFF
+            val b = bb.short.toInt() and 0xFFFF
+            floats[outIdx++] = r * invScale
+            floats[outIdx++] = g * invScale
+            floats[outIdx++] = b * invScale
+            floats[outIdx++] = 1.0f
+        }
+        return ParsedLut3D(
+            size = size,
+            domainMin = floatArrayOf(dMin, dMin, dMin),
+            domainMax = floatArrayOf(dMax, dMax, dMax),
+            rgbaFloats = floats
+        )
     }
 
     fun parseCube(input: InputStream, sourceName: String): ParsedLut3D {

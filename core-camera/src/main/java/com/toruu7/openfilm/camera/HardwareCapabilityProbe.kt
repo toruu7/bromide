@@ -75,11 +75,12 @@ object HardwareCapabilityProbe {
             ?: backCandidates.firstOrNull()
 
         if (mainBack != null) {
-            // Probe all physical sub-cameras inside the logical rear camera (e.g. S24 camera 0 -> physicals 2=UW, 5=Main, 6=3x Tele).
-            // Binding all rear physical lenses through the same logical cameraId keeps CameraDevice open across 0.6x / 1x / 3x!
+            val mainChars = runCatching { manager.getCameraCharacteristics(mainBack.cameraId) }.getOrNull()
+            // Probe all physical sub-cameras inside the logical rear camera (e.g. S24 camera 0 -> physicals 2=UW, 5=Main, 6=3x Tele,
+            // or Galaxy Ultra / Xiaomi Ultra / Pixel Pro with additional 5x/10x periscope sensors).
+            // Binding rear physical lenses through the same logical cameraId keeps CameraDevice open across rear switches!
             val physicalBackLenses = mutableListOf<LensDescriptor>()
             if (mainBack.isViaLogicalMultiCamera && Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
-                val mainChars = runCatching { manager.getCameraCharacteristics(mainBack.cameraId) }.getOrNull()
                 val physIds = runCatching { mainChars?.physicalCameraIds?.toList() }.getOrNull().orEmpty()
                 for (physId in physIds) {
                     val pChars = runCatching { manager.getCameraCharacteristics(physId) }.getOrNull() ?: continue
@@ -98,15 +99,16 @@ object HardwareCapabilityProbe {
             }
 
             // 1x Main Wide: use logical camera 0 default (physicalCameraId = null, zoom = 1.0f) which natively maps
-            // to the primary 1x sensor (e.g. physId=5 on S24) with full LEVEL_3 HDR_PLUS_RAW support while keeping
-            // CameraDevice 0 open for fast in-place switches to physical 0.6x ("2") and physical 3x ("6").
+            // to the primary 1x sensor with full HDR_PLUS_RAW support while keeping CameraDevice open for rear sub-cameras.
             val physMain = physicalBackLenses
                 .filter { it.equivalentFocalLengthMm in 20..36 }
                 .minByOrNull { abs(it.equivalentFocalLengthMm - 24) }
+            val mainEqFocalMm = mainBack.equivalentFocalLengthMm.coerceAtLeast(18)
             val resolvedMain = mainBack.copy(
                 role = LensRole.MAIN_WIDE,
                 physicalCameraId = null,
-                zoomRatioForLogical = 1.0f
+                zoomRatioForLogical = 1.0f,
+                opticalZoomLabel = "1x"
             )
             resolvedLenses += resolvedMain
 
@@ -115,38 +117,78 @@ object HardwareCapabilityProbe {
                 .filter { it.cameraId != mainBack.cameraId && it.equivalentFocalLengthMm <= 19 }
                 .minByOrNull { it.equivalentFocalLengthMm }
 
-            val standaloneTele = backCandidates
-                .filter { it.cameraId != mainBack.cameraId && it.equivalentFocalLengthMm >= 48 }
-                .minByOrNull { abs(it.equivalentFocalLengthMm - 70) }
-
-            // 0.6x Ultrawide: prefer physical child inside logical camera 0 (keeps CameraDevice 0 open!), else standalone UW
+            // 0.5x / 0.6x Ultrawide:
+            //   1. Physical child inside logical camera 0
+            //   2. Standalone public rear UW camera
+            //   3. Logical CONTROL_ZOOM_RATIO < 1.0x fallback (for Pixel/OnePlus/Moto OEMs hiding physical UW IDs)
             val physUw = physicalBackLenses
                 .filter { it.physicalCameraId != physMain?.physicalCameraId && it.equivalentFocalLengthMm <= 19 }
                 .minByOrNull { it.equivalentFocalLengthMm }
-            val resolvedUw = (physUw ?: standaloneUw)?.copy(
-                role = LensRole.ULTRAWIDE,
-                zoomRatioForLogical = 1.0f
-            )
+            val logicalZoomRange = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                mainChars?.get(CameraCharacteristics.CONTROL_ZOOM_RATIO_RANGE)
+            } else null
+            val logicalUwFallback = if (physUw == null && standaloneUw == null && logicalZoomRange != null && logicalZoomRange.lower <= 0.72f) {
+                val minZ = logicalZoomRange.lower.coerceIn(0.45f, 0.72f)
+                val uwEqMm = (mainEqFocalMm * minZ).roundToInt().coerceIn(11, 19)
+                notes += "Synthesized logical UW via CONTROL_ZOOM_RATIO=${"%.2f".format(minZ)} (~${uwEqMm}mm eq)"
+                mainBack.copy(
+                    role = LensRole.ULTRAWIDE,
+                    physicalCameraId = null,
+                    equivalentFocalLengthMm = uwEqMm,
+                    zoomRatioForLogical = minZ,
+                    opticalZoomLabel = formatOpticalZoomLabel(uwEqMm, mainEqFocalMm, explicitRatio = minZ)
+                )
+            } else null
+
+            val resolvedUw = (physUw ?: standaloneUw)?.let { uw ->
+                uw.copy(
+                    role = LensRole.ULTRAWIDE,
+                    zoomRatioForLogical = 1.0f,
+                    opticalZoomLabel = formatOpticalZoomLabel(uw.equivalentFocalLengthMm, mainEqFocalMm)
+                )
+            } ?: logicalUwFallback
             if (resolvedUw != null) {
                 resolvedLenses += resolvedUw
             }
 
-            // 3x Telephoto: ONLY bind a real optical telephoto sensor (physical child inside logical camera 0 or standalone).
-            // Never fall back to digitally cropping the 1x main sensor!
-            val physTele = physicalBackLenses
-                .filter { it.physicalCameraId != physMain?.physicalCameraId && it.equivalentFocalLengthMm >= 48 }
-                .minByOrNull { abs(it.equivalentFocalLengthMm - 70) }
-            val resolvedTele = (physTele ?: standaloneTele)?.copy(
-                role = LensRole.TELEPHOTO,
-                zoomRatioForLogical = 1.0f
-            )
-            if (resolvedTele != null) {
-                resolvedLenses += resolvedTele
+            // Optical Telephoto & Super-Telephoto (supports 2x, 3x, 3.2x, 5x, and 10x multi-telephoto flagships like Ultra/Pro!)
+            // Prefer physical children inside logical camera 0, deduplicating standalone sensors within +/-10mm.
+            val teleThresholdMm = (mainEqFocalMm * 1.75f).roundToInt().coerceAtLeast(44)
+            val physTeles = physicalBackLenses
+                .filter { it.physicalCameraId != physMain?.physicalCameraId && it.equivalentFocalLengthMm >= teleThresholdMm }
+                .sortedBy { it.equivalentFocalLengthMm }
+            val standaloneTeles = backCandidates
+                .filter { cand ->
+                    cand.cameraId != mainBack.cameraId &&
+                        cand.equivalentFocalLengthMm >= teleThresholdMm &&
+                        physTeles.none { p -> abs(p.equivalentFocalLengthMm - cand.equivalentFocalLengthMm) <= 10 }
+                }
+                .sortedBy { it.equivalentFocalLengthMm }
+            val allTeles = (physTeles + standaloneTeles).sortedBy { it.equivalentFocalLengthMm }
+
+            val primaryTele = allTeles.firstOrNull()
+            if (primaryTele != null) {
+                resolvedLenses += primaryTele.copy(
+                    role = LensRole.TELEPHOTO,
+                    zoomRatioForLogical = 1.0f,
+                    opticalZoomLabel = formatOpticalZoomLabel(primaryTele.equivalentFocalLengthMm, mainEqFocalMm)
+                )
+                // If device has a second distinct longer periscope (e.g. 5x ~115-120mm or 10x ~230mm alongside 3x), bind it too!
+                val superTele = allTeles
+                    .filter { it.equivalentFocalLengthMm >= primaryTele.equivalentFocalLengthMm + 25 }
+                    .maxByOrNull { it.equivalentFocalLengthMm }
+                if (superTele != null) {
+                    resolvedLenses += superTele.copy(
+                        role = LensRole.SUPER_TELEPHOTO,
+                        zoomRatioForLogical = 1.0f,
+                        opticalZoomLabel = formatOpticalZoomLabel(superTele.equivalentFocalLengthMm, mainEqFocalMm)
+                    )
+                }
             }
         }
 
         if (frontLens != null) {
-            resolvedLenses += frontLens
+            resolvedLenses += frontLens.copy(opticalZoomLabel = "1x")
         }
 
         val socModel = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
@@ -245,6 +287,16 @@ object HardwareCapabilityProbe {
         val bounded = sizes.filter { maxOf(it.width, it.height) <= MAX_PREFERRED_LONG_EDGE }
         val pool = if (bounded.isNotEmpty()) bounded else sizes
         return pool.maxByOrNull { it.width.toLong() * it.height.toLong() }
+    }
+
+    private fun formatOpticalZoomLabel(eqFocalMm: Int, mainEqFocalMm: Int, explicitRatio: Float? = null): String {
+        val ratio = explicitRatio ?: (eqFocalMm.toFloat() / mainEqFocalMm.coerceAtLeast(1).toFloat())
+        return when {
+            ratio < 0.92f -> String.format(java.util.Locale.US, "%.1fx", ratio)
+            ratio <= 1.25f -> "1x"
+            ratio >= 4.4f || abs(ratio - ratio.roundToInt()) <= 0.22f -> "${ratio.roundToInt()}x"
+            else -> String.format(java.util.Locale.US, "%.1fx", ratio)
+        }
     }
 
     private fun hardwareLevelName(level: Int): String = when (level) {

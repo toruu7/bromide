@@ -27,6 +27,13 @@ class FilmPackUnitTest {
         assertEquals(2, parsed.size)
         assertEquals(2 * 2 * 2 * 4, parsed.rgbaFloats.size)
         assertEquals(1.0f, parsed.rgbaFloats[parsed.rgbaFloats.size - 2], 1e-5f)
+
+        val lut5Bytes = CubeLutParser.encodeBinaryLut5(parsed)
+        val decoded = CubeLutParser.parseStream(ByteArrayInputStream(lut5Bytes), "test.lut5")
+        assertEquals(parsed.size, decoded.size)
+        for (i in parsed.rgbaFloats.indices) {
+            assertEquals(parsed.rgbaFloats[i], decoded.rgbaFloats[i], 1e-4f)
+        }
     }
 
     @Test

@@ -6,8 +6,11 @@ import android.content.Intent
 import android.content.IntentSender
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
+import android.graphics.ImageDecoder
 import android.graphics.Matrix
 import android.net.Uri
+import android.util.LruCache
+import android.util.Size
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.IntentSenderRequest
@@ -808,9 +811,77 @@ private fun ContactSheetTile(
     }
 }
 
+/**
+ * Bounded process-wide thumbnail/preview LruCache so 120 Hz Film Roll scrolling & Lightbox swiping
+ * hit memory in 0 ms without re-decoding MediaStore streams as tiles recycle off-screen.
+ */
+object FilmRollBitmapCache {
+    private val maxKb: Int = minOf(
+        28 * 1024,
+        (Runtime.getRuntime().maxMemory() / 1024L / 8L).toInt()
+    ).coerceAtLeast(8 * 1024)
+
+    private val cache = object : LruCache<String, Bitmap>(maxKb) {
+        override fun sizeOf(key: String, value: Bitmap): Int = (value.allocationByteCount / 1024).coerceAtLeast(1)
+    }
+
+    fun get(uri: Uri, maxDim: Int): Bitmap? {
+        val key = "$uri@$maxDim"
+        val bmp = cache.get(key)
+        if (bmp != null && bmp.isRecycled) {
+            cache.remove(key)
+            return null
+        }
+        return bmp
+    }
+
+    fun put(uri: Uri, maxDim: Int, bitmap: Bitmap) {
+        if (!bitmap.isRecycled) {
+            cache.put("$uri@$maxDim", bitmap)
+        }
+    }
+
+    fun evictUris(uris: Collection<Uri>) {
+        if (uris.isEmpty()) return
+        val prefixes = uris.map { "$it@" }
+        val keys = cache.snapshot().keys
+        for (k in keys) {
+            if (prefixes.any { k.startsWith(it) }) {
+                cache.remove(k)
+            }
+        }
+    }
+}
+
 suspend fun loadDownsampledBitmap(context: Context, uri: Uri, maxDim: Int): Bitmap? =
     withContext(Dispatchers.IO) {
-        runCatching {
+        FilmRollBitmapCache.get(uri, maxDim)?.let { return@withContext it }
+
+        val decoded = runCatching {
+            // Fast OS-accelerated thumbnail path for grid & deck thumbnails (<= 420px)
+            if (maxDim <= 420) {
+                runCatching {
+                    context.contentResolver.loadThumbnail(uri, Size(maxDim, maxDim), null)
+                }.getOrNull()?.takeIf { !it.isRecycled }?.let { return@runCatching it }
+            }
+
+            // Single-pass ImageDecoder (minSdk = 30): automatic EXIF rotation + exact target sizing + software ARGB_8888 for GLES!
+            val source = ImageDecoder.createSource(context.contentResolver, uri)
+            ImageDecoder.decodeBitmap(source) { decoder, info, _ ->
+                decoder.allocator = ImageDecoder.ALLOCATOR_SOFTWARE
+                val srcW = info.size.width.coerceAtLeast(1)
+                val srcH = info.size.height.coerceAtLeast(1)
+                val longEdge = maxOf(srcW, srcH)
+                if (longEdge > maxDim) {
+                    val scale = maxDim.toFloat() / longEdge.toFloat()
+                    decoder.setTargetSize(
+                        (srcW * scale).toInt().coerceAtLeast(1),
+                        (srcH * scale).toInt().coerceAtLeast(1)
+                    )
+                }
+            }
+        }.getOrNull() ?: runCatching {
+            // Legacy fallback if a 3rd-party content provider fails ImageDecoder
             val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
             context.contentResolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it, null, bounds) }
             val maxSrc = maxOf(bounds.outWidth, bounds.outHeight).coerceAtLeast(1)
@@ -821,7 +892,6 @@ suspend fun loadDownsampledBitmap(context: Context, uri: Uri, maxDim: Int): Bitm
                 BitmapFactory.decodeStream(it, null, opts)
             } ?: return@runCatching null
 
-            // Honor EXIF orientation so imported Gallery photos open upright in Darkroom & Lightbox
             val orientation = context.contentResolver.openInputStream(uri)?.use { ins ->
                 runCatching {
                     ExifInterface(ins).getAttributeInt(
@@ -849,4 +919,9 @@ suspend fun loadDownsampledBitmap(context: Context, uri: Uri, maxDim: Int): Bitm
                 oriented
             }
         }.getOrNull()
+
+        if (decoded != null && !decoded.isRecycled) {
+            FilmRollBitmapCache.put(uri, maxDim, decoded)
+        }
+        decoded
     }

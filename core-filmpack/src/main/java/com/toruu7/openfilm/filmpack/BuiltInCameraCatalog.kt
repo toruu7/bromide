@@ -12,7 +12,7 @@ object BuiltInCameraCatalog {
         // --- 35mm & Disposable (10) ---
         LookManifest(
             id = "solaris_35",
-            lutAssetPath = "filmpacks/luts/solaris_35.cube",
+            lutAssetPath = "filmpacks/luts/solaris_35.lut5",
             contrast = 1.06f, saturation = 1.06f, shadowLift = 0.015f, warmthShift = 0.05f,
             halation = HalationConfig(enabled = true, linearThreshold = 0.92f, radiusNorm = 0.017f, strength = 0.34f, tintR = 1.0f, tintG = 0.28f, tintB = 0.09f),
             grain = GrainConfig(sizeNorm = 1.25f, intensity = 0.22f, shadowWeight = 0.72f, chromaGrain = 0.16f),
@@ -20,7 +20,7 @@ object BuiltInCameraCatalog {
         ),
         LookManifest(
             id = "amber_classic",
-            lutAssetPath = "filmpacks/luts/amber_classic.cube",
+            lutAssetPath = "filmpacks/luts/amber_classic.lut5",
             contrast = 1.04f, saturation = 0.98f, shadowLift = 0.025f, warmthShift = 0.07f,
             halation = HalationConfig(enabled = true, linearThreshold = 0.96f, radiusNorm = 0.015f, strength = 0.28f, tintR = 1.0f, tintG = 0.32f, tintB = 0.10f),
             grain = GrainConfig(sizeNorm = 1.35f, intensity = 0.26f, shadowWeight = 0.76f, chromaGrain = 0.18f),
@@ -28,7 +28,7 @@ object BuiltInCameraCatalog {
         ),
         LookManifest(
             id = "velvet_u",
-            lutAssetPath = "filmpacks/luts/velvet_u.cube",
+            lutAssetPath = "filmpacks/luts/velvet_u.lut5",
             contrast = 1.08f, saturation = 1.03f, shadowLift = 0.01f, warmthShift = -0.02f,
             halation = HalationConfig(enabled = true, linearThreshold = 1.02f, radiusNorm = 0.014f, strength = 0.22f),
             grain = GrainConfig(sizeNorm = 1.15f, intensity = 0.18f, shadowWeight = 0.68f, chromaGrain = 0.12f),
@@ -36,7 +36,7 @@ object BuiltInCameraCatalog {
         ),
         LookManifest(
             id = "pocket_fun",
-            lutAssetPath = "filmpacks/luts/pocket_fun.cube",
+            lutAssetPath = "filmpacks/luts/pocket_fun.lut5",
             contrast = 1.12f, saturation = 1.10f, shadowLift = 0.035f, warmthShift = -0.01f,
             halation = HalationConfig(enabled = true, linearThreshold = 0.88f, radiusNorm = 0.020f, strength = 0.32f, tintR = 1.0f, tintG = 0.34f, tintB = 0.16f),
             grain = GrainConfig(sizeNorm = 1.65f, intensity = 0.36f, shadowWeight = 0.80f, chromaGrain = 0.24f),
@@ -44,7 +44,7 @@ object BuiltInCameraCatalog {
         ),
         LookManifest(
             id = "quartz_400",
-            lutAssetPath = "filmpacks/luts/quartz_400.cube",
+            lutAssetPath = "filmpacks/luts/quartz_400.lut5",
             contrast = 1.10f, saturation = 0.96f, shadowLift = 0.012f, warmthShift = -0.04f,
             halation = HalationConfig(enabled = true, linearThreshold = 0.98f, radiusNorm = 0.016f, strength = 0.25f),
             grain = GrainConfig(sizeNorm = 1.30f, intensity = 0.25f, shadowWeight = 0.74f, chromaGrain = 0.14f),
@@ -52,7 +52,7 @@ object BuiltInCameraCatalog {
         ),
         LookManifest(
             id = "cine_800t",
-            lutAssetPath = "filmpacks/luts/cine_800t.cube",
+            lutAssetPath = "filmpacks/luts/cine_800t.lut5",
             contrast = 1.12f, saturation = 1.05f, shadowLift = 0.018f, warmthShift = -0.08f,
             halation = HalationConfig(enabled = true, linearThreshold = 0.82f, radiusNorm = 0.025f, strength = 0.58f, tintR = 1.0f, tintG = 0.20f, tintB = 0.06f),
             grain = GrainConfig(sizeNorm = 1.40f, intensity = 0.28f, shadowWeight = 0.78f, chromaGrain = 0.16f),
@@ -60,7 +60,7 @@ object BuiltInCameraCatalog {
         ),
         LookManifest(
             id = "mono_400",
-            lutAssetPath = "filmpacks/luts/mono_400.cube",
+            lutAssetPath = "filmpacks/luts/mono_400.lut5",
             contrast = 1.18f, saturation = 0.0f, shadowLift = 0.010f,
             halation = HalationConfig(enabled = true, linearThreshold = 1.05f, radiusNorm = 0.015f, strength = 0.24f, tintR = 0.95f, tintG = 0.95f, tintB = 0.95f),
             grain = GrainConfig(sizeNorm = 1.38f, intensity = 0.30f, shadowWeight = 0.76f, chromaGrain = 0.0f),
@@ -68,7 +68,7 @@ object BuiltInCameraCatalog {
         ),
         LookManifest(
             id = "crimson_ir",
-            lutAssetPath = "filmpacks/luts/crimson_ir.cube",
+            lutAssetPath = "filmpacks/luts/crimson_ir.lut5",
             contrast = 1.10f, saturation = 1.14f, shadowLift = 0.015f,
             halation = HalationConfig(enabled = true, linearThreshold = 0.90f, radiusNorm = 0.022f, strength = 0.42f, tintR = 1.0f, tintG = 0.15f, tintB = 0.22f),
             grain = GrainConfig(sizeNorm = 1.35f, intensity = 0.24f, shadowWeight = 0.72f, chromaGrain = 0.15f),
@@ -76,7 +76,7 @@ object BuiltInCameraCatalog {
         ),
         LookManifest(
             id = "chrome_slide",
-            lutAssetPath = "filmpacks/luts/chrome_slide.cube",
+            lutAssetPath = "filmpacks/luts/chrome_slide.lut5",
             contrast = 1.16f, saturation = 1.15f, shadowLift = 0.0f, warmthShift = 0.02f,
             halation = HalationConfig(enabled = true, linearThreshold = 1.08f, radiusNorm = 0.013f, strength = 0.18f),
             grain = GrainConfig(sizeNorm = 1.05f, intensity = 0.16f, shadowWeight = 0.65f, chromaGrain = 0.10f),
@@ -84,7 +84,7 @@ object BuiltInCameraCatalog {
         ),
         LookManifest(
             id = "sprocket_135",
-            lutAssetPath = "filmpacks/luts/sprocket_135.cube",
+            lutAssetPath = "filmpacks/luts/sprocket_135.lut5",
             contrast = 1.08f, saturation = 1.04f, shadowLift = 0.02f, warmthShift = 0.04f,
             halation = HalationConfig(enabled = true, linearThreshold = 0.94f, radiusNorm = 0.018f, strength = 0.32f),
             grain = GrainConfig(sizeNorm = 1.32f, intensity = 0.26f, shadowWeight = 0.75f, chromaGrain = 0.16f),
@@ -95,7 +95,7 @@ object BuiltInCameraCatalog {
         // --- Digital & RAW "R" (8) ---
         LookManifest(
             id = "street_grd",
-            lutAssetPath = "filmpacks/luts/street_grd.cube",
+            lutAssetPath = "filmpacks/luts/street_grd.lut5",
             contrast = 1.15f, saturation = 0.92f, shadowLift = 0.005f, warmthShift = -0.02f,
             halation = HalationConfig(enabled = false),
             grain = GrainConfig(sizeNorm = 1.00f, intensity = 0.16f, shadowWeight = 0.80f, chromaGrain = 0.08f),
@@ -103,7 +103,7 @@ object BuiltInCameraCatalog {
         ),
         LookManifest(
             id = "ccd_2004",
-            lutAssetPath = "filmpacks/luts/ccd_2004.cube",
+            lutAssetPath = "filmpacks/luts/ccd_2004.lut5",
             contrast = 1.09f, saturation = 1.10f, shadowLift = 0.014f, warmthShift = -0.03f,
             halation = HalationConfig(enabled = true, linearThreshold = 0.90f, radiusNorm = 0.014f, strength = 0.26f, tintR = 0.92f, tintG = 0.96f, tintB = 1.0f),
             grain = GrainConfig(sizeNorm = 1.10f, intensity = 0.18f, shadowWeight = 0.82f, chromaGrain = 0.22f),
@@ -111,7 +111,7 @@ object BuiltInCameraCatalog {
         ),
         LookManifest(
             id = "chrome_fx",
-            lutAssetPath = "filmpacks/luts/chrome_fx.cube",
+            lutAssetPath = "filmpacks/luts/chrome_fx.lut5",
             contrast = 1.09f, saturation = 0.90f, shadowLift = 0.010f, warmthShift = -0.01f,
             halation = HalationConfig(enabled = true, linearThreshold = 1.05f, radiusNorm = 0.014f, strength = 0.16f),
             grain = GrainConfig(sizeNorm = 1.12f, intensity = 0.15f, shadowWeight = 0.70f, chromaGrain = 0.09f),
@@ -119,7 +119,7 @@ object BuiltInCameraCatalog {
         ),
         LookManifest(
             id = "velvia_fq",
-            lutAssetPath = "filmpacks/luts/velvia_fq.cube",
+            lutAssetPath = "filmpacks/luts/velvia_fq.lut5",
             contrast = 1.12f, saturation = 1.18f, shadowLift = 0.0f, warmthShift = 0.01f,
             halation = HalationConfig(enabled = false),
             grain = GrainConfig(sizeNorm = 1.00f, intensity = 0.12f, shadowWeight = 0.65f, chromaGrain = 0.08f),
@@ -127,7 +127,7 @@ object BuiltInCameraCatalog {
         ),
         LookManifest(
             id = "cine_om",
-            lutAssetPath = "filmpacks/luts/cine_om.cube",
+            lutAssetPath = "filmpacks/luts/cine_om.lut5",
             contrast = 1.07f, saturation = 1.03f, shadowLift = 0.012f, warmthShift = 0.03f,
             halation = HalationConfig(enabled = true, linearThreshold = 0.92f, radiusNorm = 0.018f, strength = 0.38f, tintR = 1.0f, tintG = 0.24f, tintB = 0.08f),
             grain = GrainConfig(sizeNorm = 1.22f, intensity = 0.20f, shadowWeight = 0.74f, chromaGrain = 0.12f),
@@ -135,7 +135,7 @@ object BuiltInCameraCatalog {
         ),
         LookManifest(
             id = "gold_kv",
-            lutAssetPath = "filmpacks/luts/gold_kv.cube",
+            lutAssetPath = "filmpacks/luts/gold_kv.lut5",
             contrast = 1.05f, saturation = 1.05f, shadowLift = 0.016f, warmthShift = 0.08f,
             halation = HalationConfig(enabled = true, linearThreshold = 0.95f, radiusNorm = 0.016f, strength = 0.30f, tintR = 1.0f, tintG = 0.36f, tintB = 0.12f),
             grain = GrainConfig(sizeNorm = 1.18f, intensity = 0.18f, shadowWeight = 0.70f, chromaGrain = 0.12f),
@@ -143,7 +143,7 @@ object BuiltInCameraCatalog {
         ),
         LookManifest(
             id = "pastel_pf",
-            lutAssetPath = "filmpacks/luts/pastel_pf.cube",
+            lutAssetPath = "filmpacks/luts/pastel_pf.lut5",
             contrast = 0.96f, saturation = 0.94f, shadowLift = 0.035f, warmthShift = 0.02f,
             halation = HalationConfig(enabled = true, linearThreshold = 0.98f, radiusNorm = 0.016f, strength = 0.22f, tintR = 1.0f, tintG = 0.55f, tintB = 0.45f),
             grain = GrainConfig(sizeNorm = 1.10f, intensity = 0.14f, shadowWeight = 0.65f, chromaGrain = 0.10f),
@@ -151,7 +151,7 @@ object BuiltInCameraCatalog {
         ),
         LookManifest(
             id = "pure_raw",
-            lutAssetPath = "filmpacks/luts/pure_raw.cube",
+            lutAssetPath = "filmpacks/luts/pure_raw.lut5",
             contrast = 1.02f, saturation = 1.00f, shadowLift = 0.0f, warmthShift = 0.0f,
             halation = HalationConfig(enabled = false),
             grain = GrainConfig(sizeNorm = 1.00f, intensity = 0.05f, shadowWeight = 0.50f, chromaGrain = 0.04f),
@@ -161,7 +161,7 @@ object BuiltInCameraCatalog {
         // --- Medium Format & Instant (5) ---
         LookManifest(
             id = "medium_66",
-            lutAssetPath = "filmpacks/luts/medium_66.cube",
+            lutAssetPath = "filmpacks/luts/medium_66.lut5",
             contrast = 1.04f, saturation = 1.01f, shadowLift = 0.015f, warmthShift = 0.03f,
             halation = HalationConfig(enabled = true, linearThreshold = 0.98f, radiusNorm = 0.015f, strength = 0.24f),
             grain = GrainConfig(sizeNorm = 0.95f, intensity = 0.15f, shadowWeight = 0.66f, chromaGrain = 0.10f),
@@ -169,7 +169,7 @@ object BuiltInCameraCatalog {
         ),
         LookManifest(
             id = "toy_pincush",
-            lutAssetPath = "filmpacks/luts/toy_pincush.cube",
+            lutAssetPath = "filmpacks/luts/toy_pincush.lut5",
             contrast = 1.14f, saturation = 1.08f, shadowLift = 0.028f, warmthShift = 0.04f,
             halation = HalationConfig(enabled = true, linearThreshold = 0.88f, radiusNorm = 0.024f, strength = 0.36f, tintR = 1.0f, tintG = 0.32f, tintB = 0.14f),
             grain = GrainConfig(sizeNorm = 1.50f, intensity = 0.30f, shadowWeight = 0.78f, chromaGrain = 0.20f),
@@ -177,7 +177,7 @@ object BuiltInCameraCatalog {
         ),
         LookManifest(
             id = "studio_67",
-            lutAssetPath = "filmpacks/luts/studio_67.cube",
+            lutAssetPath = "filmpacks/luts/studio_67.lut5",
             contrast = 1.03f, saturation = 0.98f, shadowLift = 0.018f, warmthShift = 0.035f,
             halation = HalationConfig(enabled = true, linearThreshold = 1.00f, radiusNorm = 0.014f, strength = 0.20f),
             grain = GrainConfig(sizeNorm = 0.92f, intensity = 0.13f, shadowWeight = 0.62f, chromaGrain = 0.09f),
@@ -185,7 +185,7 @@ object BuiltInCameraCatalog {
         ),
         LookManifest(
             id = "instant_classic",
-            lutAssetPath = "filmpacks/luts/instant_classic.cube",
+            lutAssetPath = "filmpacks/luts/instant_classic.lut5",
             contrast = 0.95f, saturation = 0.88f, shadowLift = 0.055f, warmthShift = 0.03f,
             halation = HalationConfig(enabled = true, linearThreshold = 0.92f, radiusNorm = 0.022f, strength = 0.26f, tintR = 0.96f, tintG = 0.88f, tintB = 0.76f),
             grain = GrainConfig(sizeNorm = 1.28f, intensity = 0.20f, shadowWeight = 0.65f, chromaGrain = 0.16f),
@@ -194,7 +194,7 @@ object BuiltInCameraCatalog {
         ),
         LookManifest(
             id = "instant_wide",
-            lutAssetPath = "filmpacks/luts/instant_wide.cube",
+            lutAssetPath = "filmpacks/luts/instant_wide.lut5",
             contrast = 0.98f, saturation = 0.94f, shadowLift = 0.042f, warmthShift = -0.01f,
             halation = HalationConfig(enabled = true, linearThreshold = 0.95f, radiusNorm = 0.018f, strength = 0.20f, tintR = 0.95f, tintG = 0.95f, tintB = 1.0f),
             grain = GrainConfig(sizeNorm = 1.18f, intensity = 0.17f, shadowWeight = 0.64f, chromaGrain = 0.12f),
@@ -205,7 +205,7 @@ object BuiltInCameraCatalog {
         // --- Half-Frame Diptych (1) ---
         LookManifest(
             id = "half_frame",
-            lutAssetPath = "filmpacks/luts/half_frame.cube",
+            lutAssetPath = "filmpacks/luts/half_frame.lut5",
             contrast = 1.07f, saturation = 1.03f, shadowLift = 0.020f, warmthShift = 0.04f,
             halation = HalationConfig(enabled = true, linearThreshold = 0.93f, radiusNorm = 0.019f, strength = 0.34f),
             grain = GrainConfig(sizeNorm = 1.48f, intensity = 0.30f, shadowWeight = 0.78f, chromaGrain = 0.18f),
@@ -215,7 +215,7 @@ object BuiltInCameraCatalog {
         // --- Liit-Inspired Glow & Mist Film Series (6) ---
         LookManifest(
             id = "glow_400",
-            lutAssetPath = "filmpacks/luts/glow_400.cube",
+            lutAssetPath = "filmpacks/luts/glow_400.lut5",
             contrast = 1.04f, saturation = 1.05f, shadowLift = 0.014f, warmthShift = 0.06f,
             halation = HalationConfig(enabled = true, linearThreshold = 0.78f, radiusNorm = 0.024f, strength = 0.48f, tintR = 1.0f, tintG = 0.34f, tintB = 0.10f),
             grain = GrainConfig(sizeNorm = 1.22f, intensity = 0.20f, shadowWeight = 0.70f, chromaGrain = 0.14f),
@@ -225,7 +225,7 @@ object BuiltInCameraCatalog {
         ),
         LookManifest(
             id = "mist_portra",
-            lutAssetPath = "filmpacks/luts/mist_portra.cube",
+            lutAssetPath = "filmpacks/luts/mist_portra.lut5",
             contrast = 1.00f, saturation = 0.99f, shadowLift = 0.018f, warmthShift = 0.04f,
             halation = HalationConfig(enabled = true, linearThreshold = 0.84f, radiusNorm = 0.020f, strength = 0.26f, tintR = 1.0f, tintG = 0.52f, tintB = 0.38f),
             grain = GrainConfig(sizeNorm = 1.12f, intensity = 0.16f, shadowWeight = 0.64f, chromaGrain = 0.10f),
@@ -235,7 +235,7 @@ object BuiltInCameraCatalog {
         ),
         LookManifest(
             id = "neon_mist",
-            lutAssetPath = "filmpacks/luts/neon_mist.cube",
+            lutAssetPath = "filmpacks/luts/neon_mist.lut5",
             contrast = 1.12f, saturation = 1.09f, shadowLift = 0.012f, warmthShift = -0.06f,
             halation = HalationConfig(enabled = true, linearThreshold = 0.66f, radiusNorm = 0.028f, strength = 0.78f, tintR = 1.0f, tintG = 0.20f, tintB = 0.07f),
             grain = GrainConfig(sizeNorm = 1.32f, intensity = 0.24f, shadowWeight = 0.76f, chromaGrain = 0.16f),
@@ -245,7 +245,7 @@ object BuiltInCameraCatalog {
         ),
         LookManifest(
             id = "kfsf_fade",
-            lutAssetPath = "filmpacks/luts/kfsf_fade.cube",
+            lutAssetPath = "filmpacks/luts/kfsf_fade.lut5",
             contrast = 1.01f, saturation = 0.93f, shadowLift = 0.028f, warmthShift = 0.02f,
             halation = HalationConfig(enabled = true, linearThreshold = 0.84f, radiusNorm = 0.019f, strength = 0.28f, tintR = 1.0f, tintG = 0.38f, tintB = 0.16f),
             grain = GrainConfig(sizeNorm = 1.28f, intensity = 0.24f, shadowWeight = 0.74f, chromaGrain = 0.14f),
@@ -256,7 +256,7 @@ object BuiltInCameraCatalog {
         ),
         LookManifest(
             id = "velvet_dream",
-            lutAssetPath = "filmpacks/luts/velvet_dream.cube",
+            lutAssetPath = "filmpacks/luts/velvet_dream.lut5",
             contrast = 0.99f, saturation = 0.99f, shadowLift = 0.024f, warmthShift = 0.05f,
             halation = HalationConfig(enabled = true, linearThreshold = 0.74f, radiusNorm = 0.026f, strength = 0.42f, tintR = 1.0f, tintG = 0.44f, tintB = 0.36f),
             grain = GrainConfig(sizeNorm = 1.18f, intensity = 0.18f, shadowWeight = 0.66f, chromaGrain = 0.12f),
@@ -267,7 +267,7 @@ object BuiltInCameraCatalog {
         ),
         LookManifest(
             id = "noir_mist",
-            lutAssetPath = "filmpacks/luts/noir_mist.cube",
+            lutAssetPath = "filmpacks/luts/noir_mist.lut5",
             contrast = 1.18f, saturation = 0.0f, shadowLift = 0.012f,
             halation = HalationConfig(enabled = true, linearThreshold = 0.78f, radiusNorm = 0.024f, strength = 0.42f, tintR = 0.98f, tintG = 0.98f, tintB = 1.0f),
             grain = GrainConfig(sizeNorm = 1.30f, intensity = 0.26f, shadowWeight = 0.76f, chromaGrain = 0.0f),

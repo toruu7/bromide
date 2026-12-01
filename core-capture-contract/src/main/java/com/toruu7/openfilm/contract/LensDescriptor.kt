@@ -21,7 +21,8 @@ data class LensDescriptor(
     val maxYuvWidth: Int = 0,
     val maxYuvHeight: Int = 0,
     val defaultCaptureTier: CaptureTier,
-    val zoomRatioForLogical: Float = 1.0f
+    val zoomRatioForLogical: Float = 1.0f,
+    val opticalZoomLabel: String = role.label
 )
 
 @Serializable
