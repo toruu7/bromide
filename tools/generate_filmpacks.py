@@ -10,10 +10,14 @@ to display-referred filmic sRGB [0..1] with:
   - Authentic split-toning, black toe density, and highlight paper tint
 """
 
+import argparse
 import math
 import os
+import struct
 
 LUT_SIZE = 33
+LUT5_MAGIC = 0x3554554C  # "LUT5" little-endian (compact 16-bit fixed-point RGB in [0..2.0])
+LUT5_MAX_VALUE = 2.0
 SHAPER_K = 24.0
 SHAPER_LN_MAX = math.log(1.0 + SHAPER_K * 8.0)  # ln(193)
 
@@ -539,14 +543,45 @@ def write_cube(path: str, title: str, cfg: dict):
         f.write("\n".join(lines) + "\n")
 
 
+def write_lut5(path: str, cfg: dict):
+    """Write compact 16-bit fixed-point binary .lut5 (~210 KB per 33x33x33 stock, max error ~1.5e-5)."""
+    inv = 1.0 / (LUT_SIZE - 1)
+    scale = 65535.0 / LUT5_MAX_VALUE
+    qvals = []
+    for bi in range(LUT_SIZE):
+        lb = shaper_to_linear(bi * inv)
+        for gi in range(LUT_SIZE):
+            lg = shaper_to_linear(gi * inv)
+            for ri in range(LUT_SIZE):
+                lr = shaper_to_linear(ri * inv)
+                out_r, out_g, out_b = apply_stock(lr, lg, lb, cfg)
+                for v in (out_r, out_g, out_b):
+                    c = clamp(v, 0.0, LUT5_MAX_VALUE)
+                    q = int(c * scale + 0.5)
+                    qvals.append(0 if q < 0 else (65535 if q > 65535 else q))
+    with open(path, "wb") as f:
+        f.write(struct.pack("<IIff", LUT5_MAGIC, LUT_SIZE, 0.0, 1.0))
+        f.write(struct.pack(f"<{len(qvals)}H", *qvals))
+
+
 def main():
+    parser = argparse.ArgumentParser(description="Generate Bromide's 30 clean-room 33x33x33 3D film LUTs.")
+    parser.add_argument(
+        "--cube",
+        action="store_true",
+        help="Also emit human-readable ASCII .cube files alongside compact binary .lut5 assets."
+    )
+    args = parser.parse_args()
+
     script_dir = os.path.dirname(os.path.abspath(__file__))
     out_dir = os.path.normpath(os.path.join(script_dir, "..", "app", "src", "main", "assets", "filmpacks", "luts"))
     os.makedirs(out_dir, exist_ok=True)
     for stock_id, cfg in STOCKS.items():
-        out_path = os.path.join(out_dir, f"{stock_id}.cube")
-        write_cube(out_path, f"Bromide {stock_id}", cfg)
-    print(f"Generated {len(STOCKS)} upgraded v2 33x33x33 .cube 3D LUTs in {out_dir}")
+        write_lut5(os.path.join(out_dir, f"{stock_id}.lut5"), cfg)
+        if args.cube:
+            write_cube(os.path.join(out_dir, f"{stock_id}.cube"), f"Bromide {stock_id}", cfg)
+    fmt = ".lut5 + .cube" if args.cube else ".lut5"
+    print(f"Generated {len(STOCKS)} clean-room v2 33x33x33 ({fmt}) 3D LUTs in {out_dir}")
 
 
 if __name__ == "__main__":

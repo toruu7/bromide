@@ -14,7 +14,7 @@ dependencyResolutionManagement {
     }
 }
 
-rootProject.name = "OpenFilm"
+rootProject.name = "Bromide"
 include(":app")
 include(":core-capture-contract")
 include(":core-filmpack")
