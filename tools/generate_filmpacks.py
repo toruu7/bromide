@@ -213,7 +213,7 @@ def apply_stock(r_lin: float, g_lin: float, b_lin: float, cfg: dict):
 
 # 30 Distinct Clean-Room Film & Digital Color Profiles (matched to Bromide / Dazz / Liit camera personalities)
 STOCKS = {
-    # CPM35: Flagship warm everyday 35mm (Kodak Portra/Gold fusion — honey skin, emerald-teal shadows, warm cream whites)
+    # CPM35: Flagship warm everyday 35mm (Kodak Portra/Gold fusion: honey skin, emerald-teal shadows, warm cream whites)
     "solaris_35": {
         "matrix": (1.04, 0.02, -0.06, -0.02, 1.03, -0.01, -0.03, 0.05, 0.98),
         "chan_gamma": (0.97, 1.00, 1.05),
@@ -225,7 +225,7 @@ STOCKS = {
         "blue_hue": -12.0, "blue_sat": 0.06, "blue_val": -0.06,
         "red_hue": 6.0, "red_sat": 0.12, "yellow_hue": -8.0, "yellow_sat": 0.10,
     },
-    # D Classic: 90s nostalgic consumer Kodak Gold 200 — sun-baked amber mids, warm olive foliage, soft nostalgic fade
+    # D Classic: 90s nostalgic consumer Kodak Gold 200: sun-baked amber mids, warm olive foliage, soft nostalgic fade
     "amber_classic": {
         "matrix": (1.06, 0.03, -0.09, 0.01, 1.02, -0.03, -0.04, 0.07, 0.97),
         "chan_gamma": (0.95, 0.99, 1.08),
@@ -236,7 +236,7 @@ STOCKS = {
         "green_hue": -14.0, "green_sat": -0.10, "green_val": -0.04,
         "blue_hue": -18.0, "blue_sat": -0.14, "yellow_hue": -10.0, "yellow_sat": 0.14,
     },
-    # Classic U: Crisp Fuji Superia / C200 daylight — signature jade-emerald greens, clean porcelain highlights, cherry reds
+    # Classic U: Crisp Fuji Superia / C200 daylight: signature jade-emerald greens, clean porcelain highlights, cherry reds
     "velvet_u": {
         "matrix": (1.01, -0.02, 0.01, -0.03, 1.05, -0.02, 0.01, 0.04, 0.95),
         "chan_gamma": (1.02, 0.98, 1.01),
@@ -248,7 +248,7 @@ STOCKS = {
         "blue_hue": -10.0, "blue_sat": 0.10, "blue_val": -0.05,
         "red_hue": -4.0, "red_sat": 0.14, "cyan_sat": 0.10,
     },
-    # D FunS: Iconic Fuji QuickSnap disposable — vivid teal-green shadow crossover, bold flash contrast, energetic pop
+    # D FunS: Iconic Fuji QuickSnap disposable: vivid teal-green shadow crossover, bold flash contrast, energetic pop
     "pocket_fun": {
         "matrix": (1.02, -0.03, 0.01, -0.02, 1.07, -0.05, -0.02, 0.08, 0.94),
         "chan_gamma": (1.01, 0.95, 1.06),
@@ -259,7 +259,7 @@ STOCKS = {
         "green_hue": 20.0, "green_sat": 0.20, "blue_hue": -16.0, "blue_sat": 0.12,
         "red_sat": 0.18, "yellow_sat": 0.12,
     },
-    # NT16: Cool-shadow Tokyo street 400 — crisp steel-blue shadows, muted foliage, silver-warm highlights
+    # NT16: Cool-shadow Tokyo street 400: crisp steel-blue shadows, muted foliage, silver-warm highlights
     "quartz_400": {
         "matrix": (0.98, 0.02, 0.00, -0.02, 1.01, 0.01, 0.02, 0.04, 0.94),
         "chan_gamma": (1.03, 1.01, 0.96),
@@ -269,7 +269,7 @@ STOCKS = {
         "shadow_tint": (-0.024, 0.008, 0.038), "mid_tint": (-0.008, 0.002, 0.012), "hl_tint": (0.024, 0.012, -0.014),
         "green_hue": 22.0, "green_sat": -0.18, "blue_hue": -8.0, "blue_sat": 0.14, "blue_val": -0.06,
     },
-    # CT2F: CineStill 800T tungsten cinema — unmistakable icy teal-cyan shadows + amber-crimson neon highlights!
+    # CT2F: CineStill 800T tungsten cinema: unmistakable icy teal-cyan shadows + amber-crimson neon highlights!
     "cine_800t": {
         "matrix": (0.97, -0.01, 0.04, -0.04, 1.03, 0.01, 0.02, 0.07, 0.91),
         "chan_gamma": (1.04, 1.00, 0.93),
@@ -280,12 +280,12 @@ STOCKS = {
         "green_hue": 26.0, "green_sat": -0.12, "cyan_sat": 0.18,
         "blue_hue": -16.0, "blue_sat": 0.18, "red_hue": -4.0, "red_sat": 0.22,
     },
-    # GR F: Tri-X / HP5 dramatic street B&W — orange-red filter sky drama + rich deep silver blacks
+    # GR F: Tri-X / HP5 dramatic street B&W: orange-red filter sky drama + rich deep silver blacks
     "mono_400": {
         "contrast": 1.24, "shoulder": 1.10, "toe_slope": 1.20, "toe_lift": 0.008, "white_ceil": 0.992,
         "bw_mix": (0.42, 0.50, 0.08), "bw_punch": 0.11, "bw_tint": (1.00, 0.994, 0.982),
     },
-    # IR: Kodak Aerochrome false-color infrared — rich magenta/crimson foliage + deep indigo-teal skies
+    # IR: Kodak Aerochrome false-color infrared: rich magenta/crimson foliage + deep indigo-teal skies
     "crimson_ir": {
         "matrix": (1.08, -0.04, -0.04, -0.03, 0.98, 0.05, 0.02, -0.02, 1.00),
         "chan_gamma": (0.96, 1.04, 0.98),
@@ -295,7 +295,7 @@ STOCKS = {
         "shadow_tint": (0.016, -0.018, 0.026), "hl_tint": (0.034, -0.012, 0.014),
         "red_hue": -8.0, "red_sat": 0.26, "blue_hue": -10.0, "blue_sat": 0.20, "blue_val": -0.10,
     },
-    # 135 SR: Ektachrome / Provia E-6 positive slide — punchy contrast, deep jewel colors, crisp blacks
+    # 135 SR: Ektachrome / Provia E-6 positive slide: punchy contrast, deep jewel colors, crisp blacks
     "chrome_slide": {
         "matrix": (1.05, -0.03, -0.02, -0.02, 1.04, -0.02, -0.01, -0.02, 1.03),
         "chan_gamma": (1.00, 1.00, 0.99),
@@ -305,7 +305,7 @@ STOCKS = {
         "shadow_tint": (-0.014, -0.006, 0.024), "hl_tint": (0.020, 0.008, -0.010),
         "red_sat": 0.20, "blue_sat": 0.22, "blue_val": -0.08, "green_hue": 8.0, "green_sat": 0.14,
     },
-    # 135 NE: Classic 35mm color negative print — warm sun-washed nostalgia paired with sprocket border
+    # 135 NE: Classic 35mm color negative print: warm sun-washed nostalgia paired with sprocket border
     "sprocket_135": {
         "matrix": (1.04, 0.02, -0.06, -0.01, 1.02, -0.01, -0.03, 0.05, 0.98),
         "chan_gamma": (0.98, 1.00, 1.04),
@@ -315,7 +315,7 @@ STOCKS = {
         "shadow_tint": (-0.018, 0.020, 0.012), "mid_tint": (0.016, 0.006, -0.016), "hl_tint": (0.032, 0.016, -0.028),
         "green_hue": 10.0, "blue_hue": -12.0, "red_sat": 0.10,
     },
-    # GRD R: Ricoh GR Positive Film — bold architectural street blacks, cool muted greens, punchy crisp highlights
+    # GRD R: Ricoh GR Positive Film: bold architectural street blacks, cool muted greens, punchy crisp highlights
     "street_grd": {
         "matrix": (1.01, 0.01, -0.02, -0.01, 1.00, 0.01, 0.01, 0.03, 0.96),
         "chan_gamma": (1.02, 1.01, 0.98),
@@ -326,7 +326,7 @@ STOCKS = {
         "green_hue": 16.0, "green_sat": -0.22, "green_val": -0.08,
         "blue_hue": -6.0, "blue_sat": 0.08, "blue_val": -0.08, "red_sat": -0.08,
     },
-    # CCD R: Iconic 2004 Sony/Canon compact CCD — luminous electric cyan-cobalt skies, vivid skin pop, crisp cool whites!
+    # CCD R: Iconic 2004 Sony/Canon compact CCD: luminous electric cyan-cobalt skies, vivid skin pop, crisp cool whites!
     "ccd_2004": {
         "matrix": (1.04, -0.04, 0.00, -0.03, 1.05, -0.02, 0.02, 0.05, 0.93),
         "chan_gamma": (1.00, 0.99, 0.96),
@@ -337,7 +337,7 @@ STOCKS = {
         "blue_hue": -18.0, "blue_sat": 0.28, "cyan_sat": 0.24,
         "green_hue": 14.0, "green_sat": 0.12, "red_hue": -6.0, "red_sat": 0.16,
     },
-    # FXN R: Fujifilm Classic Chrome — editorial muted terracotta reds, deep slate-cyan skies, rich documentary shadows!
+    # FXN R: Fujifilm Classic Chrome: editorial muted terracotta reds, deep slate-cyan skies, rich documentary shadows!
     "chrome_fx": {
         "matrix": (0.97, 0.05, -0.02, -0.02, 1.02, 0.00, 0.01, 0.06, 0.93),
         "chan_gamma": (1.02, 1.00, 0.98),
@@ -349,7 +349,7 @@ STOCKS = {
         "blue_hue": -22.0, "blue_sat": -0.14, "blue_val": -0.10,
         "green_hue": 20.0, "green_sat": -0.18, "green_val": -0.07, "yellow_hue": -6.0,
     },
-    # FQS R: Fujifilm Velvia 50 — lush jewel emerald landscapes, deep royal blue skies, glowing sunset reds
+    # FQS R: Fujifilm Velvia 50: lush jewel emerald landscapes, deep royal blue skies, glowing sunset reds
     "velvia_fq": {
         "matrix": (1.05, -0.04, -0.01, -0.03, 1.06, -0.03, -0.01, -0.02, 1.03),
         "chan_gamma": (1.00, 0.99, 0.98),
@@ -360,7 +360,7 @@ STOCKS = {
         "green_hue": 12.0, "green_sat": 0.24, "green_val": -0.06,
         "blue_hue": 6.0, "blue_sat": 0.24, "blue_val": -0.10, "red_sat": 0.16,
     },
-    # OFM: Kodak Vision3 250D cinema negative — balanced teal-amber cinema separation with silky highlight latitude
+    # OFM: Kodak Vision3 250D cinema negative: balanced teal-amber cinema separation with silky highlight latitude
     "cine_om": {
         "matrix": (1.03, 0.01, -0.04, -0.03, 1.03, 0.00, 0.00, 0.05, 0.95),
         "chan_gamma": (0.99, 1.00, 1.02),
@@ -370,7 +370,7 @@ STOCKS = {
         "shadow_tint": (-0.022, 0.016, 0.022), "mid_tint": (0.016, 0.004, -0.016), "hl_tint": (0.034, 0.012, -0.026),
         "green_hue": 16.0, "green_sat": -0.08, "blue_hue": -14.0, "blue_sat": 0.10, "red_hue": 4.0, "red_sat": 0.10,
     },
-    # KV88: Golden-hour amber film negative — glowing sunset golds, warm honey skin, deep bronze shadows
+    # KV88: Golden-hour amber film negative: glowing sunset golds, warm honey skin, deep bronze shadows
     "gold_kv": {
         "matrix": (1.07, 0.03, -0.10, 0.00, 1.03, -0.03, -0.04, 0.06, 0.98),
         "chan_gamma": (0.94, 0.99, 1.09),
@@ -380,7 +380,7 @@ STOCKS = {
         "shadow_tint": (-0.010, 0.014, -0.008), "mid_tint": (0.032, 0.014, -0.030), "hl_tint": (0.052, 0.026, -0.046),
         "green_hue": -16.0, "green_sat": -0.08, "blue_hue": -16.0, "red_hue": 8.0, "yellow_sat": 0.16,
     },
-    # PF: Japanese airy pastel portrait (Pro 400H overexposed look) — bright delicate mint-cyan & soft blush highlights
+    # PF: Japanese airy pastel portrait (Pro 400H overexposed look): bright delicate mint-cyan & soft blush highlights
     "pastel_pf": {
         "matrix": (1.01, 0.01, -0.02, -0.01, 1.02, -0.01, 0.01, 0.03, 0.96),
         "chan_gamma": (0.98, 0.99, 1.00),
@@ -396,7 +396,7 @@ STOCKS = {
         "toe_lift": 0.002, "white_ceil": 0.998,
         "pre_gain": (1.00, 1.00, 1.00),
     },
-    # DQS: Medium-format 120 Portra 160 — silky smooth tonal transitions, refined warm ivory highlights
+    # DQS: Medium-format 120 Portra 160: silky smooth tonal transitions, refined warm ivory highlights
     "medium_66": {
         "matrix": (1.03, 0.01, -0.04, -0.01, 1.02, -0.01, -0.02, 0.03, 0.99),
         "chan_gamma": (0.98, 1.00, 1.03),
@@ -406,7 +406,7 @@ STOCKS = {
         "shadow_tint": (-0.012, 0.012, 0.012), "mid_tint": (0.012, 0.004, -0.010), "hl_tint": (0.026, 0.014, -0.020),
         "green_hue": 10.0, "green_sat": -0.08, "blue_hue": -8.0,
     },
-    # Hoga: Holga 120N cross-processed toy camera — bold warm amber highlights, purple-teal shadow quirks, punchy lomo saturation
+    # Hoga: Holga 120N cross-processed toy camera: bold warm amber highlights, purple-teal shadow quirks, punchy lomo saturation
     "toy_pincush": {
         "matrix": (1.06, 0.02, -0.08, -0.02, 1.05, -0.03, 0.02, 0.05, 0.93),
         "chan_gamma": (0.96, 0.99, 1.07),
@@ -416,7 +416,7 @@ STOCKS = {
         "shadow_tint": (0.014, 0.024, 0.028), "mid_tint": (0.024, 0.006, -0.022), "hl_tint": (0.044, 0.022, -0.038),
         "green_hue": -16.0, "blue_hue": -18.0, "red_sat": 0.20,
     },
-    # S 67: Mamiya RZ67 studio portrait — luminous warm peach skin, soft refined shadows, delicate desaturated greens
+    # S 67: Mamiya RZ67 studio portrait: luminous warm peach skin, soft refined shadows, delicate desaturated greens
     "studio_67": {
         "matrix": (1.03, 0.02, -0.05, -0.01, 1.01, 0.00, -0.02, 0.03, 0.99),
         "chan_gamma": (0.97, 1.00, 1.03),
@@ -426,7 +426,7 @@ STOCKS = {
         "shadow_tint": (-0.008, 0.012, 0.010), "mid_tint": (0.018, 0.006, -0.012), "hl_tint": (0.028, 0.014, -0.020),
         "green_hue": 10.0, "green_sat": -0.14, "blue_hue": -10.0, "blue_sat": -0.08,
     },
-    # Inst SQC: Polaroid 600 / SX-70 integral square print — unmistakable teal-green shadow base, creamy vintage ivory whites
+    # Inst SQC: Polaroid 600 / SX-70 integral square print: unmistakable teal-green shadow base, creamy vintage ivory whites
     "instant_classic": {
         "matrix": (1.01, 0.02, -0.03, -0.02, 1.05, -0.03, -0.02, 0.08, 0.94),
         "chan_gamma": (0.98, 0.96, 1.05),
@@ -436,7 +436,7 @@ STOCKS = {
         "shadow_tint": (-0.024, 0.038, 0.030), "mid_tint": (0.018, 0.014, -0.018), "hl_tint": (0.038, 0.028, -0.026),
         "green_hue": 20.0, "green_sat": -0.18, "blue_hue": -22.0, "blue_sat": -0.16, "red_hue": 6.0, "red_sat": -0.08,
     },
-    # Inst C: Fujifilm Instax Wide/Mini — crisp cool-mint shadow base, bright airy white highlights, clean pastel color
+    # Inst C: Fujifilm Instax Wide/Mini: crisp cool-mint shadow base, bright airy white highlights, clean pastel color
     "instant_wide": {
         "matrix": (1.00, 0.00, 0.00, -0.02, 1.04, -0.02, 0.01, 0.05, 0.94),
         "chan_gamma": (1.01, 0.98, 0.99),
@@ -446,7 +446,7 @@ STOCKS = {
         "shadow_tint": (-0.016, 0.024, 0.034), "hl_tint": (0.020, 0.014, -0.008),
         "green_hue": 16.0, "green_sat": -0.10, "blue_hue": -12.0, "cyan_sat": 0.12,
     },
-    # D Half: Classic Olympus Pen half-frame 35mm — punchy warm Kodak Ultramax daylight storytelling
+    # D Half: Classic Olympus Pen half-frame 35mm: punchy warm Kodak Ultramax daylight storytelling
     "half_frame": {
         "matrix": (1.05, 0.02, -0.07, -0.02, 1.03, -0.01, -0.02, 0.05, 0.97),
         "chan_gamma": (0.97, 1.00, 1.05),
@@ -457,7 +457,7 @@ STOCKS = {
         "green_hue": 12.0, "blue_hue": -12.0, "red_sat": 0.12,
     },
     # --- Liit-Inspired Glow & Mist Flagship Film Series ---
-    # Glow 400: Rich golden-hour Kodak 400 paired with Black Pro-Mist 1/4 — deep blacks, glowing honey highlights!
+    # Glow 400: Rich golden-hour Kodak 400 paired with Black Pro-Mist 1/4: deep blacks, glowing honey highlights!
     "glow_400": {
         "matrix": (1.06, 0.03, -0.09, -0.01, 1.03, -0.02, -0.03, 0.06, 0.97),
         "chan_gamma": (0.95, 0.99, 1.06),
@@ -467,7 +467,7 @@ STOCKS = {
         "shadow_tint": (-0.016, 0.016, 0.008), "mid_tint": (0.026, 0.012, -0.024), "hl_tint": (0.048, 0.024, -0.038),
         "green_hue": 10.0, "green_sat": -0.06, "blue_hue": -14.0, "red_hue": 6.0, "red_sat": 0.14, "yellow_sat": 0.14,
     },
-    # Mist P: Airy pastel Portra + White Mist — silky luminous skin, soft sage greens, creamy sunlit whites
+    # Mist P: Airy pastel Portra + White Mist: silky luminous skin, soft sage greens, creamy sunlit whites
     "mist_portra": {
         "matrix": (1.03, 0.02, -0.05, -0.01, 1.02, -0.01, -0.01, 0.04, 0.97),
         "chan_gamma": (0.97, 1.00, 1.02),
@@ -477,7 +477,7 @@ STOCKS = {
         "shadow_tint": (0.008, 0.018, 0.016), "mid_tint": (0.020, 0.008, -0.006), "hl_tint": (0.032, 0.020, -0.012),
         "green_hue": 14.0, "green_sat": -0.16, "blue_hue": -10.0, "blue_sat": -0.08, "red_sat": 0.06,
     },
-    # Neon Mist: Blade Runner / Wong Kar-Wai night street — deep emerald-cyan shadows + fiery crimson neon bloom!
+    # Neon Mist: Blade Runner / Wong Kar-Wai night street: deep emerald-cyan shadows + fiery crimson neon bloom!
     "neon_mist": {
         "matrix": (0.98, -0.02, 0.04, -0.04, 1.04, 0.00, 0.02, 0.08, 0.90),
         "chan_gamma": (1.03, 0.99, 0.92),
@@ -488,7 +488,7 @@ STOCKS = {
         "green_hue": 28.0, "green_sat": -0.06, "cyan_sat": 0.24,
         "blue_hue": -18.0, "blue_sat": 0.22, "red_hue": -4.0, "red_sat": 0.28,
     },
-    # KFS: Iconic Liit/Dazz muted sage-emerald matte film fade — moody dark pine greens, velvety lifted charcoal shadows
+    # KFS: Iconic Liit/Dazz muted sage-emerald matte film fade: moody dark pine greens, velvety lifted charcoal shadows
     "kfsf_fade": {
         "matrix": (0.99, 0.03, -0.02, -0.02, 1.04, -0.02, -0.02, 0.07, 0.95),
         "chan_gamma": (1.01, 0.97, 1.03),
@@ -499,7 +499,7 @@ STOCKS = {
         "green_hue": 20.0, "green_sat": -0.20, "green_val": -0.08,
         "blue_hue": -18.0, "blue_sat": -0.16, "red_sat": -0.08,
     },
-    # Dream: Liit signature Orton Dream Glow stock — lush rose-amber highlight bloom with velvet plum-indigo shadows
+    # Dream: Liit signature Orton Dream Glow stock: lush rose-amber highlight bloom with velvet plum-indigo shadows
     "velvet_dream": {
         "matrix": (1.05, 0.01, -0.06, -0.02, 1.00, 0.02, 0.01, 0.02, 0.97),
         "chan_gamma": (0.96, 1.01, 1.01),
@@ -509,7 +509,7 @@ STOCKS = {
         "shadow_tint": (0.018, 0.008, 0.030), "mid_tint": (0.022, 0.004, 0.008), "hl_tint": (0.042, 0.018, 0.006),
         "green_hue": 14.0, "green_sat": -0.20, "red_hue": -8.0, "red_sat": 0.14, "yellow_hue": -6.0,
     },
-    # Noir Mist: Dramatic cinema B&W with Black Mist 1/2 highlight halos — deep inky blacks + luminous selenium silver whites
+    # Noir Mist: Dramatic cinema B&W with Black Mist 1/2 highlight halos: deep inky blacks + luminous selenium silver whites
     "noir_mist": {
         "contrast": 1.22, "shoulder": 1.06, "toe_slope": 1.18, "toe_lift": 0.014, "white_ceil": 0.992,
         "bw_mix": (0.36, 0.54, 0.10), "bw_punch": 0.10, "bw_tint": (0.985, 0.992, 1.015),

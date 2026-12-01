@@ -358,7 +358,7 @@ fun DarkroomEditorOverlay(
                 }
             }
 
-            // Floating Bottom-Left: Small Rounded Original Thumbnail (Hold to Compare — pure borderless crop!)
+            // Floating Bottom-Left: Small Rounded Original Thumbnail (Hold to Compare: pure borderless crop!)
             sourcePreview?.let { orig ->
                 Box(
                     modifier = Modifier

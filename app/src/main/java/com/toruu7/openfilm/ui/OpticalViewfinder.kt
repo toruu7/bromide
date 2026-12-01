@@ -440,7 +440,7 @@ fun OpticalViewfinder(
                 }
             }
 
-            // Live Accelerometer Horizon Level Crosshair (+) — Dazz Cam signature tool
+            // Live Accelerometer Horizon Level Crosshair (+): Dazz Cam signature tool
             if (showLevel) {
                 val cx = left + frameW * 0.5f
                 val cy = top + frameH * 0.5f

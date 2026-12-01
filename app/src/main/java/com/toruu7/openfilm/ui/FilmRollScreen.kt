@@ -330,7 +330,7 @@ fun FilmRollOverlay(
                     }
                 }
 
-                // Floating Apple Capsule Action Bar: Edit (Liit Darkroom), Share, Open — pure tonal chrome, zero AI borders!
+                // Floating Apple Capsule Action Bar: Edit (Liit Darkroom), Share, Open: pure tonal chrome, zero AI borders!
                 Box(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -607,7 +607,7 @@ fun FilmRollOverlay(
                         }
                     }
 
-                    // Batch Delete Pill — tonal red fill, zero AI stroke
+                    // Batch Delete Pill: tonal red fill, zero AI stroke
                     Row(
                         modifier = Modifier
                             .height(42.dp)

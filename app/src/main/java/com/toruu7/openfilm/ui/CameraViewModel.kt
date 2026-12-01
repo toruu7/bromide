@@ -813,7 +813,7 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
             return
         }
         if (renderQueue.isQueueFull()) {
-            showBanner("Developing queue full — wait a moment")
+            showBanner("Developing queue full, wait a moment")
             return
         }
 

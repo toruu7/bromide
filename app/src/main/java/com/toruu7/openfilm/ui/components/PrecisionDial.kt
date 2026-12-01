@@ -87,7 +87,7 @@ fun PrecisionInstrumentDial(
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(8.dp)
     ) {
-        // Apple-style full-pill segmented EV / WB toggle — pure tonal well, zero outline stroke
+        // Apple-style full-pill segmented EV / WB toggle: pure tonal well, zero outline stroke
         Row(
             modifier = Modifier
                 .clip(CircleShape)
@@ -214,7 +214,7 @@ fun PrecisionInstrumentDial(
             )
         }
 
-        // Tabular Live Value Pill — tap to reset to 0.0 / AUTO
+        // Tabular Live Value Pill: tap to reset to 0.0 / AUTO
         val readout = if (dialMode == DialMode.EXPOSURE) {
             if (abs(evBias) < 0.05f) "0.0" else "${if (evBias > 0) "+" else ""}${"%.1f".format(evBias)}"
         } else {

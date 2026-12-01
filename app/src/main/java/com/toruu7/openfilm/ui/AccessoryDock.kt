@@ -346,7 +346,7 @@ fun AccessoryDockSheet(
                             ) {
                                 if (gel == FlashGelColor.NONE) {
                                     Text(
-                                        "—",
+                                        "-",
                                         style = MaterialTheme.typography.labelMedium,
                                         color = if (selected) OpenFilmColors.MeterAmber else OpenFilmColors.EngravedSilver
                                     )

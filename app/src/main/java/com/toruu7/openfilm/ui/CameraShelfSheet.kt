@@ -240,7 +240,7 @@ fun CameraShelfSheet(
 
             Spacer(Modifier.height(14.dp))
 
-            // Bottom Circular Lens & Accessory Rail — Apple tonal circles, zero artificial outline borders!
+            // Bottom Circular Lens & Accessory Rail: Apple tonal circles, zero artificial outline borders!
             Row(
                 modifier = Modifier
                     .fillMaxWidth()

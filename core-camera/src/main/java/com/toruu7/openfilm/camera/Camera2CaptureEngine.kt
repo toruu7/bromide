@@ -383,7 +383,7 @@ class Camera2CaptureEngine(
                 schedulePreviewWatchdog(lens, expectedGen)
                 return
             }
-            // Session/device died silently — purge zombie handles and fall through to clean reopen!
+            // Session/device died silently: purge zombie handles and fall through to clean reopen!
             Log.w(TAG, "Fast-path preview failed on ${lens.role.label}; purging stale camera handles and reopening")
             closeCameraLocked()
         }

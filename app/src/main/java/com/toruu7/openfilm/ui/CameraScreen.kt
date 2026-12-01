@@ -487,7 +487,7 @@ fun CameraScreen(
                                 )
                             }
 
-                            // Center focal-length circle (available on EVERY camera — rear & front! Shows exact mm e.g. 24, 35, 50, 85, 105)
+                            // Center focal-length circle (available on EVERY camera: rear & front! Shows exact mm e.g. 24, 35, 50, 85, 105)
                             if (focalOptions.isNotEmpty()) {
                                 val lensOpen = stripMode == UtilityStripMode.LENSES
                                 val isDigitalCropped = liveDigitalCropFactor > 1.02f
