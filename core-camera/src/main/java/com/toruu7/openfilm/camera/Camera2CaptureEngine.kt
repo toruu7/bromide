@@ -46,6 +46,7 @@ import com.toruu7.openfilm.contract.LensRole
 import com.toruu7.openfilm.contract.PixelBufferFormat
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.asCoroutineDispatcher
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -60,6 +61,7 @@ import java.io.FileOutputStream
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicLong
 import kotlin.math.pow
 import kotlin.math.roundToInt
 
@@ -81,8 +83,12 @@ class Camera2CaptureEngine(
 
     private val cameraThread = HandlerThread("OpenFilmCamera2").apply { start() }
     private val cameraHandler = Handler(cameraThread.looper)
-    private val sessionExecutor = Executors.newSingleThreadExecutor()
+    private val sessionExecutor = Executors.newSingleThreadExecutor { r -> Thread(r, "OpenFilmCam2Session") }
+    private val cameraOpsExecutor = Executors.newSingleThreadExecutor { r -> Thread(r, "OpenFilmCam2Ops") }
+    private val cameraOpsDispatcher = cameraOpsExecutor.asCoroutineDispatcher()
     private val sessionMutex = Mutex()
+    private val switchGeneration = AtomicLong(0L)
+    private val previewFrameCounter = AtomicLong(0L)
 
     private val _state = MutableStateFlow(CaptureEngineState())
     override val state: StateFlow<CaptureEngineState> = _state.asStateFlow()
@@ -120,6 +126,7 @@ class Camera2CaptureEngine(
         kotlinx.coroutines.SupervisorJob() + Dispatchers.Default
     )
     @Volatile private var recoveryJob: kotlinx.coroutines.Job? = null
+    @Volatile private var watchdogJob: kotlinx.coroutines.Job? = null
 
     fun setPreferredInitialLensRole(role: LensRole?) {
         preferredInitialLensRole = role
@@ -137,7 +144,7 @@ class Camera2CaptureEngine(
             activeLens = defaultLens
         )
         if (defaultLens != null && previewSurface?.isValid == true && !isPaused) {
-            openLensWithRetry(defaultLens)
+            openLensWithRetry(defaultLens, expectedGen = switchGeneration.get())
         }
         report
     }
@@ -148,22 +155,25 @@ class Camera2CaptureEngine(
     private val isPaused: Boolean
         get() = previewPausedForOverlay || pausedForLifecycle
 
-    suspend fun attachPreviewSurface(surface: Surface) {
+    suspend fun attachPreviewSurface(surface: Surface) = withContext(cameraOpsDispatcher) {
         previewSurface = surface
-        if (isPaused) return
+        if (isPaused) return@withContext
         val targetLens = activeLens
             ?: _state.value.activeLens
             ?: _capabilityReport.value?.lenses?.firstOrNull { it.role == LensRole.MAIN_WIDE }
             ?: _capabilityReport.value?.lenses?.firstOrNull()
         if (targetLens != null) {
-            openLensWithRetry(targetLens)
+            openLensWithRetry(targetLens, expectedGen = switchGeneration.get())
         }
     }
 
-    suspend fun detachPreviewSurface() = sessionMutex.withLock {
-        previewSurface = null
-        closeCameraLocked()
-        _state.value = _state.value.copy(isReady = false, isCapturing = false)
+    suspend fun detachPreviewSurface() = withContext(cameraOpsDispatcher) {
+        watchdogJob?.cancel()
+        sessionMutex.withLock {
+            previewSurface = null
+            closeCameraLocked()
+            _state.value = _state.value.copy(isReady = false, isCapturing = false)
+        }
     }
 
     /**
@@ -186,46 +196,86 @@ class Camera2CaptureEngine(
         reconcileCameraPauseState()
     }
 
-    private suspend fun reconcileCameraPauseState() {
+    private suspend fun reconcileCameraPauseState() = withContext(cameraOpsDispatcher) {
         if (isPaused) {
+            watchdogJob?.cancel()
+            recoveryJob?.cancel()
             sessionMutex.withLock {
                 closeCameraLocked()
                 _state.value = _state.value.copy(isReady = false, isCapturing = false)
             }
         } else {
-            val surface = previewSurface?.takeIf { it.isValid } ?: return
+            val surface = previewSurface?.takeIf { it.isValid } ?: return@withContext
             val targetLens = activeLens
                 ?: _state.value.activeLens
                 ?: _capabilityReport.value?.lenses?.firstOrNull { it.role == LensRole.MAIN_WIDE }
                 ?: _capabilityReport.value?.lenses?.firstOrNull()
-                ?: return
-            openLensWithRetry(targetLens)
+                ?: return@withContext
+            openLensWithRetry(targetLens, expectedGen = switchGeneration.get())
         }
     }
 
+    private fun isSuperseded(expectedGen: Long?): Boolean =
+        expectedGen != null && switchGeneration.get() != expectedGen
+
     /**
-     * Opens the lens with automatic short retries (handles brief ERROR_CAMERA_IN_USE / ERROR_CAMERA_DISABLED
-     * windows right after screen unlock or switching back from another camera app).
+     * Opens the lens off the main thread with automatic short retries (handles brief ERROR_CAMERA_IN_USE /
+     * ERROR_CAMERA_DISABLED / HAL drain windows on unlock, app switch, or rapid front<->rear lens flips).
+     * Forces a clean fresh CameraDevice reopen on retry attempts so wedged multi-camera sessions never stick.
      */
-    private suspend fun openLensWithRetry(lens: LensDescriptor) {
-        for (attempt in 0 until 4) {
-            if (isPaused) return
-            openLensInternal(lens)
-            if (_state.value.isReady && cameraDevice != null && captureSession != null) return
-            if (attempt < 3) {
-                kotlinx.coroutines.delay(240L * (attempt + 1))
+    private suspend fun openLensWithRetry(
+        lens: LensDescriptor,
+        expectedGen: Long? = null,
+        maxAttempts: Int = 4,
+        forceFreshFirstAttempt: Boolean = false
+    ) = withContext(cameraOpsDispatcher) {
+        for (attempt in 0 until maxAttempts) {
+            if (isPaused || isSuperseded(expectedGen)) return@withContext
+            openLensInternal(
+                lens = lens,
+                expectedGen = expectedGen,
+                forceFreshReopen = forceFreshFirstAttempt || attempt > 0
+            )
+            if (_state.value.isReady && cameraDevice != null && captureSession != null) return@withContext
+            if (isPaused || isSuperseded(expectedGen)) return@withContext
+            if (attempt < maxAttempts - 1) {
+                kotlinx.coroutines.delay(220L * (attempt + 1))
             }
         }
     }
 
+    /**
+     * Signals any in-flight retry or tier step-down on a previous lens to yield immediately
+     * when the user has already tapped a newer lens.
+     */
+    fun preemptPendingSwitch() {
+        switchGeneration.incrementAndGet()
+    }
+
     override suspend fun switchLens(role: LensRole) {
         val target = _state.value.availableLenses.firstOrNull { it.role == role } ?: return
-        openLensInternal(target)
+        // Bump generation immediately BEFORE entering cameraOpsDispatcher so any superseded retry/step-down exits early!
+        val gen = switchGeneration.incrementAndGet()
+        withContext(cameraOpsDispatcher) {
+            openLensWithRetry(target, expectedGen = gen, maxAttempts = 3)
+            // Safety net: if an auxiliary sensor still failed all retries and user hasn't switched away,
+            // recover cleanly onto 1x Main Wide instead of leaving the viewfinder stuck black!
+            if (!isPaused && !isSuperseded(gen) &&
+                !(_state.value.isReady && cameraDevice != null && captureSession != null) &&
+                target.role != LensRole.MAIN_WIDE
+            ) {
+                val mainFallback = _state.value.availableLenses.firstOrNull { it.role == LensRole.MAIN_WIDE }
+                if (mainFallback != null) {
+                    Log.w(TAG, "Lens ${target.role.label} failed after retries; recovering onto 1x Main Wide")
+                    openLensWithRetry(mainFallback, expectedGen = gen, maxAttempts = 2, forceFreshFirstAttempt = true)
+                }
+            }
+        }
     }
 
     override fun setExposureBias(ev: Float) {
         currentEvBias = ev.coerceIn(-3.0f, 3.0f)
-        updateRepeatingPreview()
+        cameraHandler.post { updateRepeatingPreview() }
     }
 
     override fun setWhiteBalanceKelvin(kelvin: Int?) {
@@ -237,43 +287,45 @@ class Camera2CaptureEngine(
     }
 
     override fun triggerTapToFocus(normX: Float, normY: Float) {
-        val session = captureSession ?: return
-        val device = cameraDevice ?: return
-        val chars = activeCharacteristics ?: return
-        val surface = previewSurface ?: return
-        val activeArray = chars.get(CameraCharacteristics.SENSOR_INFO_ACTIVE_ARRAY_SIZE) ?: return
+        cameraHandler.post {
+            val session = captureSession ?: return@post
+            val device = cameraDevice ?: return@post
+            val chars = activeCharacteristics ?: return@post
+            val surface = previewSurface?.takeIf { it.isValid } ?: return@post
+            val activeArray = chars.get(CameraCharacteristics.SENSOR_INFO_ACTIVE_ARRAY_SIZE) ?: return@post
 
-        val cx = (normX.coerceIn(0.05f, 0.95f) * activeArray.width()).roundToInt()
-        val cy = (normY.coerceIn(0.05f, 0.95f) * activeArray.height()).roundToInt()
-        val half = (minOf(activeArray.width(), activeArray.height()) * 0.08f).roundToInt()
-        val rect = Rect(
-            (cx - half).coerceIn(0, activeArray.width() - 1),
-            (cy - half).coerceIn(0, activeArray.height() - 1),
-            (cx + half).coerceIn(1, activeArray.width()),
-            (cy + half).coerceIn(1, activeArray.height())
-        )
-        val metering = arrayOf(MeteringRectangle(rect, MeteringRectangle.METERING_WEIGHT_MAX - 100))
+            val cx = (normX.coerceIn(0.05f, 0.95f) * activeArray.width()).roundToInt()
+            val cy = (normY.coerceIn(0.05f, 0.95f) * activeArray.height()).roundToInt()
+            val half = (minOf(activeArray.width(), activeArray.height()) * 0.08f).roundToInt()
+            val rect = Rect(
+                (cx - half).coerceIn(0, activeArray.width() - 1),
+                (cy - half).coerceIn(0, activeArray.height() - 1),
+                (cx + half).coerceIn(1, activeArray.width()),
+                (cy + half).coerceIn(1, activeArray.height())
+            )
+            val metering = arrayOf(MeteringRectangle(rect, MeteringRectangle.METERING_WEIGHT_MAX - 100))
 
-        runCatching {
-            val builder = buildPreviewRequest(device, surface, chars)
-            if ((chars.get(CameraCharacteristics.CONTROL_MAX_REGIONS_AF) ?: 0) > 0) {
-                builder.set(CaptureRequest.CONTROL_AF_REGIONS, metering)
-                builder.set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_AUTO)
-                builder.set(CaptureRequest.CONTROL_AF_TRIGGER, CameraMetadata.CONTROL_AF_TRIGGER_START)
-            }
-            if ((chars.get(CameraCharacteristics.CONTROL_MAX_REGIONS_AE) ?: 0) > 0) {
-                builder.set(CaptureRequest.CONTROL_AE_REGIONS, metering)
-            }
-            session.capture(builder.build(), null, cameraHandler)
+            runCatching {
+                val builder = buildPreviewRequest(device, surface, chars)
+                if ((chars.get(CameraCharacteristics.CONTROL_MAX_REGIONS_AF) ?: 0) > 0) {
+                    builder.set(CaptureRequest.CONTROL_AF_REGIONS, metering)
+                    builder.set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_AUTO)
+                    builder.set(CaptureRequest.CONTROL_AF_TRIGGER, CameraMetadata.CONTROL_AF_TRIGGER_START)
+                }
+                if ((chars.get(CameraCharacteristics.CONTROL_MAX_REGIONS_AE) ?: 0) > 0) {
+                    builder.set(CaptureRequest.CONTROL_AE_REGIONS, metering)
+                }
+                session.capture(builder.build(), null, cameraHandler)
 
-            val repeat = buildPreviewRequest(device, surface, chars)
-            if ((chars.get(CameraCharacteristics.CONTROL_MAX_REGIONS_AF) ?: 0) > 0) {
-                repeat.set(CaptureRequest.CONTROL_AF_REGIONS, metering)
+                val repeat = buildPreviewRequest(device, surface, chars)
+                if ((chars.get(CameraCharacteristics.CONTROL_MAX_REGIONS_AF) ?: 0) > 0) {
+                    repeat.set(CaptureRequest.CONTROL_AF_REGIONS, metering)
+                }
+                if ((chars.get(CameraCharacteristics.CONTROL_MAX_REGIONS_AE) ?: 0) > 0) {
+                    repeat.set(CaptureRequest.CONTROL_AE_REGIONS, metering)
+                }
+                session.setRepeatingRequest(repeat.build(), previewCallback, cameraHandler)
             }
-            if ((chars.get(CameraCharacteristics.CONTROL_MAX_REGIONS_AE) ?: 0) > 0) {
-                repeat.set(CaptureRequest.CONTROL_AE_REGIONS, metering)
-            }
-            session.setRepeatingRequest(repeat.build(), previewCallback, cameraHandler)
         }
     }
 
@@ -290,10 +342,17 @@ class Camera2CaptureEngine(
     private fun LensDescriptor.tierKey(): String =
         if (physicalCameraId != null) "$cameraId:$physicalCameraId" else cameraId
 
-    private suspend fun openLensInternal(lens: LensDescriptor) = sessionMutex.withLock {
-        if (isPaused) {
-            activeLens = lens
-            _state.value = _state.value.copy(activeLens = lens, isReady = false)
+    private suspend fun openLensInternal(
+        lens: LensDescriptor,
+        expectedGen: Long? = null,
+        forceFreshReopen: Boolean = false
+    ) = sessionMutex.withLock {
+        watchdogJob?.cancel()
+        if (isPaused || isSuperseded(expectedGen)) {
+            if (isPaused) {
+                activeLens = lens
+                _state.value = _state.value.copy(activeLens = lens, isReady = false)
+            }
             return
         }
         val surface = previewSurface?.takeIf { it.isValid } ?: run {
@@ -307,7 +366,7 @@ class Camera2CaptureEngine(
         // FAST PATH 1: Already on this exact cameraId + physicalCameraId with valid reader & live session
         val needsRaw = resolvedTier == CaptureTier.HDR_PLUS_RAW || resolvedTier == CaptureTier.SINGLE_RAW
         val hasNeededReader = if (needsRaw) rawImageReader != null else yuvImageReader != null
-        if (cameraDevice != null && captureSession != null &&
+        if (!forceFreshReopen && cameraDevice != null && captureSession != null &&
             openCameraId == lens.cameraId && openPhysicalCameraId == lens.physicalCameraId && hasNeededReader
         ) {
             activeLens = lens
@@ -321,6 +380,7 @@ class Camera2CaptureEngine(
                     lastFallbackReason = reason,
                     lastError = null
                 )
+                schedulePreviewWatchdog(lens, expectedGen)
                 return
             }
             // Session/device died silently — purge zombie handles and fall through to clean reopen!
@@ -334,7 +394,7 @@ class Camera2CaptureEngine(
         activeTier = resolvedTier
         activeFallbackReason = reason
 
-        val reuseOpenDevice = cameraDevice != null && openCameraId == targetLens.cameraId
+        val reuseOpenDevice = !forceFreshReopen && cameraDevice != null && openCameraId == targetLens.cameraId
         _state.value = _state.value.copy(
             isReady = false,
             activeLens = targetLens,
@@ -366,17 +426,17 @@ class Camera2CaptureEngine(
             }
             cameraDevice = opened
             openCameraId = targetLens.cameraId
-            if (isPaused || previewSurface?.isValid != true) {
-                closeCameraLocked()
+            if (isPaused || isSuperseded(expectedGen) || previewSurface?.isValid != true) {
+                if (isPaused || previewSurface?.isValid != true) closeCameraLocked()
                 return
             }
             opened
         }
 
-        var configuredResult = configureWithTierStepDownLocked(device, targetLens, surface, resolvedTier, reason)
-        // Self-healing fallback: if reusing an open device failed (e.g. HAL died or evicted mid-switch),
+        var configuredResult = configureWithTierStepDownLocked(device, targetLens, surface, resolvedTier, reason, expectedGen)
+        // Self-healing fallback: if reusing an open device failed (e.g. HAL died, wedged waitUntilIdle, or evicted mid-switch),
         // close cleanly, open a fresh CameraDevice, and retry configuration once!
-        if (configuredResult == null && reuseOpenDevice && !isPaused) {
+        if (configuredResult == null && reuseOpenDevice && !isPaused && !isSuperseded(expectedGen)) {
             Log.w(TAG, "Reused CameraDevice failed to reconfigure; closing and reopening camera ${targetLens.cameraId}")
             closeCameraLocked()
             val fresh = openCameraDevice(targetLens.cameraId)
@@ -384,15 +444,18 @@ class Camera2CaptureEngine(
                 device = fresh
                 cameraDevice = fresh
                 openCameraId = targetLens.cameraId
-                if (isPaused || previewSurface?.isValid != true) {
-                    closeCameraLocked()
+                if (isPaused || isSuperseded(expectedGen) || previewSurface?.isValid != true) {
+                    if (isPaused || previewSurface?.isValid != true) closeCameraLocked()
                     return
                 }
-                configuredResult = configureWithTierStepDownLocked(fresh, targetLens, surface, resolvedTier, reason)
+                configuredResult = configureWithTierStepDownLocked(fresh, targetLens, surface, resolvedTier, reason, expectedGen)
             }
         }
         if (isPaused) {
             closeCameraLocked()
+            return
+        }
+        if (isSuperseded(expectedGen)) {
             return
         }
         if (configuredResult != null) {
@@ -400,49 +463,57 @@ class Camera2CaptureEngine(
             openPhysicalCameraId = targetLens.physicalCameraId
             activeTier = configuredResult.first
             activeFallbackReason = configuredResult.second
-            updateRepeatingPreview()
-            val elapsed = SystemClock.elapsedRealtime() - switchStartMs
-            Log.i(
-                TAG,
-                "Lens ready: role=${targetLens.role.label} id=${targetLens.cameraId} phys=${targetLens.physicalCameraId} " +
-                    "tier=$activeTier reuseDevice=$reuseOpenDevice in ${elapsed}ms"
-            )
-            _state.value = _state.value.copy(
-                isReady = true,
-                activeLens = targetLens,
-                activeTier = activeTier,
-                lastFallbackReason = activeFallbackReason,
-                lastError = null
-            )
+            if (updateRepeatingPreview()) {
+                val elapsed = SystemClock.elapsedRealtime() - switchStartMs
+                Log.i(
+                    TAG,
+                    "Lens ready: role=${targetLens.role.label} id=${targetLens.cameraId} phys=${targetLens.physicalCameraId} " +
+                        "tier=$activeTier reuseDevice=$reuseOpenDevice in ${elapsed}ms"
+                )
+                _state.value = _state.value.copy(
+                    isReady = true,
+                    activeLens = targetLens,
+                    activeTier = activeTier,
+                    lastFallbackReason = activeFallbackReason,
+                    lastError = null
+                )
+                schedulePreviewWatchdog(targetLens, expectedGen)
+                return
+            }
+            Log.w(TAG, "Repeating preview failed right after configure on ${targetLens.role.label}; closing stale handle")
+            closeCameraLocked()
+            _state.value = _state.value.copy(isReady = false, lastError = "Preview failed to start on ${targetLens.role.label}")
             return
         }
 
         // FALLBACK A: If explicit physicalId on MAIN_WIDE failed (OEM quirk), fall back to logical default (still 1x main, no crop)
-        if (targetLens.physicalCameraId != null && targetLens.role == LensRole.MAIN_WIDE) {
+        if (targetLens.physicalCameraId != null && targetLens.role == LensRole.MAIN_WIDE && !isSuperseded(expectedGen)) {
             val logicalMain = targetLens.copy(physicalCameraId = null)
             activeCharacteristics = logChars
-            val mainFallback = configureWithTierStepDownLocked(device, logicalMain, surface, resolvedTier, reason)
+            val mainFallback = configureWithTierStepDownLocked(device, logicalMain, surface, resolvedTier, reason, expectedGen)
             if (mainFallback != null) {
                 activeLens = logicalMain
                 openPhysicalCameraId = null
                 activeTier = mainFallback.first
                 activeFallbackReason = mainFallback.second
-                updateRepeatingPreview()
-                _state.value = _state.value.copy(
-                    isReady = true,
-                    activeLens = logicalMain,
-                    activeTier = activeTier,
-                    lastFallbackReason = activeFallbackReason,
-                    lastError = null
-                )
-                return
+                if (updateRepeatingPreview()) {
+                    _state.value = _state.value.copy(
+                        isReady = true,
+                        activeLens = logicalMain,
+                        activeTier = activeTier,
+                        lastFallbackReason = activeFallbackReason,
+                        lastError = null
+                    )
+                    schedulePreviewWatchdog(logicalMain, expectedGen)
+                    return
+                }
             }
         }
 
         // FALLBACK B: If physicalId (e.g. "2" ultrawide) is also exposed as a public standalone camera ID, open it directly!
         val pid = targetLens.physicalCameraId
         val publicIds = runCatching { cameraManager.cameraIdList.toList() }.getOrElse { emptyList() }
-        if (pid != null && pid != targetLens.cameraId && publicIds.contains(pid)) {
+        if (pid != null && pid != targetLens.cameraId && publicIds.contains(pid) && !isSuperseded(expectedGen)) {
             Log.w(TAG, "Physical session ${targetLens.cameraId}/$pid failed; falling back to standalone camera $pid")
             closeCameraLocked()
             val standaloneChars = runCatching { cameraManager.getCameraCharacteristics(pid) }.getOrNull()
@@ -454,28 +525,48 @@ class Camera2CaptureEngine(
                 openPhysicalCameraId = null
                 logicalCharacteristics = standaloneChars
                 activeCharacteristics = standaloneChars
-                val fb = configureWithTierStepDownLocked(standaloneDevice, standaloneLens, surface, resolvedTier, reason)
+                val fb = configureWithTierStepDownLocked(standaloneDevice, standaloneLens, surface, resolvedTier, reason, expectedGen)
                 if (fb != null) {
                     activeLens = standaloneLens
                     activeTier = fb.first
                     activeFallbackReason = fb.second
-                    updateRepeatingPreview()
-                    _state.value = _state.value.copy(
-                        isReady = true,
-                        activeLens = standaloneLens,
-                        activeTier = activeTier,
-                        lastFallbackReason = activeFallbackReason,
-                        lastError = null
-                    )
-                    return
+                    if (updateRepeatingPreview()) {
+                        _state.value = _state.value.copy(
+                            isReady = true,
+                            activeLens = standaloneLens,
+                            activeTier = activeTier,
+                            lastFallbackReason = activeFallbackReason,
+                            lastError = null
+                        )
+                        schedulePreviewWatchdog(standaloneLens, expectedGen)
+                        return
+                    }
                 }
             }
         }
 
+        closeCameraLocked()
         _state.value = _state.value.copy(
             isReady = false,
             lastError = "Camera session could not be configured on lens ${lens.role.label}"
         )
+    }
+
+    /**
+     * Verifies that Camera2 preview frames are genuinely arriving after a lens switch.
+     * If an OEM HAL silently stalls after onConfigured without throwing onError, forces a clean fresh reopen!
+     */
+    private fun schedulePreviewWatchdog(lens: LensDescriptor, expectedGen: Long?) {
+        val baselineFrames = previewFrameCounter.get()
+        watchdogJob?.cancel()
+        watchdogJob = recoveryScope.launch {
+            kotlinx.coroutines.delay(1_800L)
+            if (isPaused || isSuperseded(expectedGen) || _state.value.isCapturing) return@launch
+            if (cameraDevice != null && activeLens?.role == lens.role && previewFrameCounter.get() == baselineFrames) {
+                Log.w(TAG, "Preview watchdog: 0 frames after 1800ms on ${lens.role.label}; forcing clean fresh reopen")
+                openLensWithRetry(lens, expectedGen = expectedGen, maxAttempts = 2, forceFreshFirstAttempt = true)
+            }
+        }
     }
 
     private suspend fun configureWithTierStepDownLocked(
@@ -483,13 +574,20 @@ class Camera2CaptureEngine(
         lens: LensDescriptor,
         surface: Surface,
         startTier: CaptureTier,
-        startReason: FallbackReason
+        startReason: FallbackReason,
+        expectedGen: Long? = null
     ): Pair<CaptureTier, FallbackReason>? {
         var tryTier = startTier
         var tryReason = startReason
         while (true) {
+            if (isPaused || isSuperseded(expectedGen) || cameraDevice !== device || !surface.isValid) {
+                return null
+            }
             val ok = configureSessionLocked(device, lens, surface, tryTier)
             if (ok) return tryTier to tryReason
+            if (isPaused || isSuperseded(expectedGen) || cameraDevice !== device || !surface.isValid) {
+                return null
+            }
             Log.w(TAG, "Session configure failed for camera=${lens.cameraId} phys=${lens.physicalCameraId} tier=$tryTier; stepping down")
             tryReason = FallbackReason.CAPTURE_SESSION_FAILED
             tryTier = when (tryTier) {
@@ -603,6 +701,7 @@ class Camera2CaptureEngine(
                 rawImageReader = rawR
                 yuvImageReader = null
                 captureSession = session
+                openPhysicalCameraId = physId
                 runCatching { oldRaw?.close() }
                 runCatching { oldYuv?.close() }
                 return true
@@ -618,6 +717,7 @@ class Camera2CaptureEngine(
                 rawImageReader = null
                 yuvImageReader = yuvR
                 captureSession = session
+                openPhysicalCameraId = physId
                 runCatching { oldRaw?.close() }
                 runCatching { oldYuv?.close() }
                 return true
@@ -731,6 +831,7 @@ class Camera2CaptureEngine(
             request: CaptureRequest,
             result: TotalCaptureResult
         ) {
+            previewFrameCounter.incrementAndGet()
             val physRes = resolvePhysicalResult(result, activeLens?.physicalCameraId)
             getMeta(result, physRes, CaptureResult.SENSOR_SENSITIVITY)?.let { lastPreviewIso = it }
             getMeta(result, physRes, CaptureResult.SENSOR_EXPOSURE_TIME)?.let { lastPreviewExposureNs = it }
@@ -746,10 +847,11 @@ class Camera2CaptureEngine(
         withContext(Dispatchers.Default) {
             val stagingDir = File(request.stagingDirPath).apply { mkdirs() }
             val captureStartMs = SystemClock.elapsedRealtime()
+            watchdogJob?.cancel()
 
             // Self-heal if user taps shutter right after a transient disconnect while foregrounded
             if ((cameraDevice == null || captureSession == null) && !isPaused && previewSurface?.isValid == true) {
-                activeLens?.let { openLensWithRetry(it) }
+                activeLens?.let { openLensWithRetry(it, expectedGen = switchGeneration.get()) }
             }
 
             // Phase A (SHORT LOCK): grab raw/YUV buffers from Camera2 sensor & release camera immediately!
@@ -1819,9 +1921,11 @@ class Camera2CaptureEngine(
     }
 
     override fun release() {
+        watchdogJob?.cancel()
         recoveryJob?.cancel()
         closeCameraLocked()
         sessionExecutor.shutdown()
+        cameraOpsExecutor.shutdown()
         cameraThread.quitSafely()
     }
 }

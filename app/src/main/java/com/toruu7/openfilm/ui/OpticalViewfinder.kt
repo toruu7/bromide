@@ -65,7 +65,7 @@ import com.toruu7.openfilm.session.TwoShotMode
 import com.toruu7.openfilm.ui.theme.OpenFilmColors
 import kotlinx.coroutines.delay
 import java.io.File
-import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicLong
 import kotlin.math.abs
 
 /**
@@ -108,20 +108,22 @@ fun OpticalViewfinder(
     var glideTargetScale by remember { mutableStateOf(1f) }
     var lastFocalMm by remember { mutableIntStateOf(targetFocalMm) }
     var switchStartedAtMs by remember { mutableLongStateOf(0L) }
+    var framesAtSwitchStart by remember { mutableLongStateOf(0L) }
     var sawCameraNotReady by remember { mutableStateOf(false) }
-    val awaitingFreshFrames = remember { AtomicInteger(0) }
+    val liveFrameCount = remember { AtomicLong(0L) }
 
     val latestCameraReady by rememberUpdatedState(isCameraReady)
     val latestShowingFrozen by rememberUpdatedState(showingFrozen)
     val latestSawNotReady by rememberUpdatedState(sawCameraNotReady)
     val latestSwitchStartMs by rememberUpdatedState(switchStartedAtMs)
+    val latestFramesAtSwitchStart by rememberUpdatedState(framesAtSwitchStart)
 
     LaunchedEffect(isCameraReady) {
         if (!isCameraReady && showingFrozen) {
             sawCameraNotReady = true
-        } else if (isCameraReady && showingFrozen && sawCameraNotReady) {
-            // Fallback dismissal in case SurfaceTexture frame arrived right before isCameraReady flipped
-            delay(140L)
+        } else if (isCameraReady && showingFrozen) {
+            // Fallback dismissal in case the new lens frame arrived right before isCameraReady flipped
+            delay(160L)
             if (showingFrozen) {
                 showingFrozen = false
             }
@@ -130,21 +132,26 @@ fun OpticalViewfinder(
 
     LaunchedEffect(lensSwitchSeq) {
         if (lensSwitchSeq <= 0) return@LaunchedEffect
-        val snap = runCatching { textureViewRef?.getBitmap(360, 480) }.getOrNull()
         glideTargetScale = when {
             targetFocalMm > lastFocalMm -> 1.055f
             targetFocalMm < lastFocalMm -> 0.955f
             else -> 1.0f
         }
         lastFocalMm = targetFocalMm
-        if (snap != null) {
-            frozenFrame = snap.asImageBitmap()
+        // Only snapshot TextureView when NOT already showing a frozen crossfade (prevents capturing blank/stale buffer on rapid taps!)
+        if (!showingFrozen && isCameraReady) {
+            val snap = runCatching { textureViewRef?.getBitmap(360, 480) }.getOrNull()
+            if (snap != null) {
+                frozenFrame = snap.asImageBitmap()
+            }
+        }
+        if (frozenFrame != null) {
             switchStartedAtMs = SystemClock.elapsedRealtime()
+            framesAtSwitchStart = liveFrameCount.get()
             sawCameraNotReady = !isCameraReady
-            awaitingFreshFrames.set(1)
             showingFrozen = true
-            // Safety ceiling well above physical sensor power-up time so the blurred frame never blinks early
-            delay(1600L)
+            // Hard safety ceiling so blurred crossfade can never stick on rapid chained switches
+            delay(1100L)
             if (showingFrozen) {
                 showingFrozen = false
             }
@@ -311,13 +318,12 @@ fun OpticalViewfinder(
                         }
 
                         override fun onSurfaceTextureUpdated(st: SurfaceTexture) {
-                            if (latestShowingFrozen && latestCameraReady) {
+                            val frameNum = liveFrameCount.incrementAndGet()
+                            if (latestShowingFrozen && latestCameraReady && frameNum > latestFramesAtSwitchStart) {
                                 val elapsed = SystemClock.elapsedRealtime() - latestSwitchStartMs
                                 // Ignore trailing frames from the previous lens before the new session starts streaming
-                                if ((latestSawNotReady || elapsed >= 90L) && awaitingFreshFrames.get() > 0) {
-                                    if (awaitingFreshFrames.decrementAndGet() <= 0) {
-                                        showingFrozen = false
-                                    }
+                                if (latestSawNotReady || elapsed >= 120L) {
+                                    showingFrozen = false
                                 }
                             }
                         }
