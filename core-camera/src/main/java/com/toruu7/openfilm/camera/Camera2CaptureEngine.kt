@@ -7,6 +7,7 @@ import android.graphics.Bitmap
 import android.graphics.ImageFormat
 import android.graphics.Matrix
 import android.graphics.Rect
+import android.graphics.SurfaceTexture
 import android.hardware.camera2.CameraCaptureSession
 import android.hardware.camera2.CameraCharacteristics
 import android.hardware.camera2.CameraDevice
@@ -106,6 +107,9 @@ class Camera2CaptureEngine(
     @Volatile private var logicalCharacteristics: CameraCharacteristics? = null
     private val characteristicsCache = java.util.concurrent.ConcurrentHashMap<String, CameraCharacteristics>()
     @Volatile private var previewSurface: Surface? = null
+    @Volatile private var previewSurfaceTexture: SurfaceTexture? = null
+    @Volatile private var activePreviewWidth: Int = 1440
+    @Volatile private var activePreviewHeight: Int = 1080
 
     private fun cachedCharacteristics(id: String): CameraCharacteristics? =
         characteristicsCache[id] ?: runCatching { cameraManager.getCameraCharacteristics(id) }.getOrNull()?.also {
@@ -155,6 +159,19 @@ class Camera2CaptureEngine(
     private val isPaused: Boolean
         get() = previewPausedForOverlay || pausedForLifecycle
 
+    suspend fun attachPreviewSurface(surfaceTexture: SurfaceTexture, surface: Surface) = withContext(cameraOpsDispatcher) {
+        previewSurfaceTexture = surfaceTexture
+        previewSurface = surface
+        if (isPaused) return@withContext
+        val targetLens = activeLens
+            ?: _state.value.activeLens
+            ?: _capabilityReport.value?.lenses?.firstOrNull { it.role == LensRole.MAIN_WIDE }
+            ?: _capabilityReport.value?.lenses?.firstOrNull()
+        if (targetLens != null) {
+            openLensWithRetry(targetLens, expectedGen = switchGeneration.get())
+        }
+    }
+
     suspend fun attachPreviewSurface(surface: Surface) = withContext(cameraOpsDispatcher) {
         previewSurface = surface
         if (isPaused) return@withContext
@@ -171,6 +188,7 @@ class Camera2CaptureEngine(
         watchdogJob?.cancel()
         sessionMutex.withLock {
             previewSurface = null
+            previewSurfaceTexture = null
             closeCameraLocked()
             _state.value = _state.value.copy(isReady = false, isCapturing = false)
         }
@@ -468,7 +486,7 @@ class Camera2CaptureEngine(
                 Log.i(
                     TAG,
                     "Lens ready: role=${targetLens.role.label} id=${targetLens.cameraId} phys=${targetLens.physicalCameraId} " +
-                        "tier=$activeTier reuseDevice=$reuseOpenDevice in ${elapsed}ms"
+                        "tier=$activeTier preview=${activePreviewWidth}x${activePreviewHeight} reuseDevice=$reuseOpenDevice in ${elapsed}ms"
                 )
                 _state.value = _state.value.copy(
                     isReady = true,
@@ -672,6 +690,37 @@ class Camera2CaptureEngine(
         }
     }
 
+    private fun selectOptimalPreviewSize(lens: LensDescriptor, chars: CameraCharacteristics?): android.util.Size {
+        val targetAspect = when {
+            lens.maxRawWidth > 0 && lens.maxRawHeight > 0 ->
+                maxOf(lens.maxRawWidth, lens.maxRawHeight).toFloat() / minOf(lens.maxRawWidth, lens.maxRawHeight).toFloat()
+            lens.maxYuvWidth > 0 && lens.maxYuvHeight > 0 ->
+                maxOf(lens.maxYuvWidth, lens.maxYuvHeight).toFloat() / minOf(lens.maxYuvWidth, lens.maxYuvHeight).toFloat()
+            else -> 4f / 3f
+        }
+        val map = chars?.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP)
+            ?: logicalCharacteristics?.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP)
+        val sizes = map?.getOutputSizes(SurfaceTexture::class.java)?.toList().orEmpty()
+        if (sizes.isEmpty()) return android.util.Size(1440, 1080)
+
+        val aspectMatched = sizes.filter { s ->
+            val longEdge = maxOf(s.width, s.height)
+            val shortEdge = minOf(s.width, s.height)
+            longEdge in 960..1920 && shortEdge >= 720 &&
+                kotlin.math.abs((longEdge.toFloat() / shortEdge.toFloat()) - targetAspect) <= 0.04f
+        }
+        if (aspectMatched.isNotEmpty()) {
+            return aspectMatched.minByOrNull { kotlin.math.abs(maxOf(it.width, it.height) - 1440) }!!
+        }
+        val bounded = sizes.filter { maxOf(it.width, it.height) in 960..1920 }
+        val pool = if (bounded.isNotEmpty()) bounded else sizes
+        return pool.minByOrNull { s ->
+            val longEdge = maxOf(s.width, s.height).toFloat()
+            val shortEdge = minOf(s.width, s.height).coerceAtLeast(1).toFloat()
+            kotlin.math.abs((longEdge / shortEdge) - targetAspect)
+        } ?: android.util.Size(1440, 1080)
+    }
+
     private suspend fun configureSessionLocked(
         device: CameraDevice,
         lens: LensDescriptor,
@@ -684,6 +733,19 @@ class Camera2CaptureEngine(
             Log.w(TAG, "Preview surface invalid before configureSessionLocked; aborting session configure")
             return false
         }
+        // Re-lock SurfaceTexture to an exact sensor-matched preview stream size (e.g. 1440x1080 4:3)
+        // right before createCaptureSession so TextureView resizes never cause Camera2 to snap to 1088x1088 (1:1)!
+        val chosenPreview = selectOptimalPreviewSize(lens, activeCharacteristics)
+        activePreviewWidth = chosenPreview.width
+        activePreviewHeight = chosenPreview.height
+        runCatching { previewSurfaceTexture?.setDefaultBufferSize(chosenPreview.width, chosenPreview.height) }
+        if (_state.value.previewBufferWidth != chosenPreview.width || _state.value.previewBufferHeight != chosenPreview.height) {
+            _state.value = _state.value.copy(
+                previewBufferWidth = chosenPreview.width,
+                previewBufferHeight = chosenPreview.height
+            )
+        }
+
         val oldRaw = rawImageReader
         val oldYuv = yuvImageReader
         val physId = lens.physicalCameraId

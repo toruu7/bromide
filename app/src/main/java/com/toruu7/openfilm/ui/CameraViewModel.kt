@@ -6,6 +6,7 @@ import android.content.ContentValues
 import android.content.Context
 import android.content.IntentSender
 import android.graphics.Bitmap
+import android.graphics.SurfaceTexture
 import android.net.Uri
 import android.os.Build
 import android.os.Environment
@@ -402,13 +403,13 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
         }.getOrNull()
     }
 
-    fun onPreviewSurfaceReady(surface: Surface) {
+    fun onPreviewSurfaceReady(surfaceTexture: SurfaceTexture, surface: Surface) {
         viewModelScope.launch {
             if (!initialized) {
                 initialized = true
                 engine.initialize()
             }
-            engine.attachPreviewSurface(surface)
+            engine.attachPreviewSurface(surfaceTexture, surface)
         }
     }
 

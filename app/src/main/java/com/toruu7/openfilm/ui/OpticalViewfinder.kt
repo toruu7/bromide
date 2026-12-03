@@ -82,6 +82,8 @@ fun OpticalViewfinder(
     shootingMode: ShootingMode,
     accessories: AccessoryState,
     isCameraReady: Boolean,
+    previewBufferWidth: Int,
+    previewBufferHeight: Int,
     lensSwitchSeq: Int,
     targetFocalMm: Int,
     digitalCropFactor: Float,
@@ -92,7 +94,7 @@ fun OpticalViewfinder(
     timerCountdown: Int,
     pendingDraft: PendingTwoShotDraft?,
     shutterFlashPulse: Boolean,
-    onSurfaceReady: (Surface) -> Unit,
+    onSurfaceReady: (SurfaceTexture, Surface) -> Unit,
     onSurfaceDestroyed: () -> Unit,
     onTapFocus: (Float, Float) -> Unit,
     onPinchZoom: (Float) -> Unit,
@@ -213,6 +215,8 @@ fun OpticalViewfinder(
         label = "digitalCropFrameAnim"
     )
     val latestOnPinchZoom by rememberUpdatedState(onPinchZoom)
+    val latestBufW by rememberUpdatedState(previewBufferWidth.coerceAtLeast(16))
+    val latestBufH by rememberUpdatedState(previewBufferHeight.coerceAtLeast(16))
     val isDigitallyCropped = animatedCropFactor > 1.02f
 
     LaunchedEffect(focusTriggerId) {
@@ -266,33 +270,35 @@ fun OpticalViewfinder(
                 }
             }
     ) {
+        fun applyCenterCropTransform(tv: TextureView, viewW: Int, viewH: Int, bufW: Int, bufH: Int) {
+            if (viewW <= 0 || viewH <= 0 || bufW <= 0 || bufH <= 0) return
+            // Camera2 landscape sensor buffers (e.g. 1440x1080) rotate 90 deg in portrait -> portrait aspect is short/long (0.75)
+            val bufferAspectPortrait = minOf(bufW, bufH).toFloat() / maxOf(bufW, bufH).toFloat()
+            val viewAspect = viewW.toFloat() / viewH.toFloat()
+            var scaleX = 1f
+            var scaleY = 1f
+            if (viewAspect > bufferAspectPortrait) {
+                scaleY = viewAspect / bufferAspectPortrait
+            } else {
+                scaleX = bufferAspectPortrait / viewAspect
+            }
+            val matrix = Matrix().apply {
+                setScale(scaleX, scaleY, viewW * 0.5f, viewH * 0.5f)
+            }
+            tv.setTransform(matrix)
+        }
+
         AndroidView(
             modifier = Modifier.fillMaxSize(),
             factory = { ctx ->
                 TextureView(ctx).apply {
                     textureViewRef = this
-                    fun applyCenterCropTransform(viewW: Int, viewH: Int) {
-                        if (viewW <= 0 || viewH <= 0) return
-                        val bufferAspectPortrait = 1080f / 1440f
-                        val viewAspect = viewW.toFloat() / viewH.toFloat()
-                        var scaleX = 1f
-                        var scaleY = 1f
-                        if (viewAspect > bufferAspectPortrait) {
-                            scaleY = viewAspect / bufferAspectPortrait
-                        } else {
-                            scaleX = bufferAspectPortrait / viewAspect
-                        }
-                        val matrix = Matrix().apply {
-                            setScale(scaleX, scaleY, viewW * 0.5f, viewH * 0.5f)
-                        }
-                        setTransform(matrix)
-                    }
-
                     surfaceTextureListener = object : TextureView.SurfaceTextureListener {
                         private var activeSurface: Surface? = null
                         override fun onSurfaceTextureAvailable(st: SurfaceTexture, w: Int, h: Int) {
-                            st.setDefaultBufferSize(1440, 1080)
-                            applyCenterCropTransform(w, h)
+                            st.setDefaultBufferSize(latestBufW, latestBufH)
+                            applyCenterCropTransform(this@apply, w, h, latestBufW, latestBufH)
+                            post { applyCenterCropTransform(this@apply, width, height, latestBufW, latestBufH) }
                             val surf = Surface(st)
                             // Prevent 30/60fps camera preview stream from down-voting the 120Hz UI display
                             runCatching {
@@ -303,11 +309,15 @@ fun OpticalViewfinder(
                                 }
                             }
                             activeSurface = surf
-                            onSurfaceReady(surf)
+                            onSurfaceReady(st, surf)
                         }
 
                         override fun onSurfaceTextureSizeChanged(st: SurfaceTexture, w: Int, h: Int) {
-                            applyCenterCropTransform(w, h)
+                            // TextureView.onSizeChanged resets SurfaceTexture buffer size to (w, h); immediately restore
+                            // sensor-matched preview buffer dims so Camera2 never snaps to a square 1088x1088 stream!
+                            st.setDefaultBufferSize(latestBufW, latestBufH)
+                            applyCenterCropTransform(this@apply, w, h, latestBufW, latestBufH)
+                            post { applyCenterCropTransform(this@apply, width, height, latestBufW, latestBufH) }
                         }
 
                         override fun onSurfaceTextureDestroyed(st: SurfaceTexture): Boolean {
@@ -328,6 +338,12 @@ fun OpticalViewfinder(
                             }
                         }
                     }
+                }
+            },
+            update = { tv ->
+                if (tv.width > 0 && tv.height > 0) {
+                    tv.surfaceTexture?.setDefaultBufferSize(latestBufW, latestBufH)
+                    applyCenterCropTransform(tv, tv.width, tv.height, latestBufW, latestBufH)
                 }
             }
         )

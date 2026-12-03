@@ -27,6 +27,8 @@ data class CaptureEngineState(
     val activeLens: LensDescriptor? = null,
     val activeTier: CaptureTier = CaptureTier.OEM_YUV,
     val availableLenses: List<LensDescriptor> = emptyList(),
+    val previewBufferWidth: Int = 1440,
+    val previewBufferHeight: Int = 1080,
     val lastFallbackReason: FallbackReason = FallbackReason.NONE,
     val lastError: String? = null
 )

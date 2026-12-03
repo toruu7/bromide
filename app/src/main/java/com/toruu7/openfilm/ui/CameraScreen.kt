@@ -212,6 +212,8 @@ fun CameraScreen(
                     shootingMode = ui.selectedCamera.shootingMode,
                     accessories = normalizedAcc,
                     isCameraReady = engine.isReady,
+                    previewBufferWidth = engine.previewBufferWidth,
+                    previewBufferHeight = engine.previewBufferHeight,
                     lensSwitchSeq = ui.lensSwitchSeq,
                     targetFocalMm = focalMm,
                     digitalCropFactor = liveDigitalCropFactor,
