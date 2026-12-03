@@ -215,6 +215,12 @@ export BROMIDE_KEY_PASS="your-key-password"
 
 ---
 
+## About the Name
+
+**Silver bromide (`AgBr`)** is the primary light-sensitive compound coated on analog film and darkroom enlarging paper ("bromide paper"). When light hits the emulsion, silver bromide crystals record the latent image before chemical development.
+
+---
+
 ## License
 
 All camera profiles, 3D LUTs, shaders, icons, and illustrations in Bromide are original works with no third-party proprietary assets.
