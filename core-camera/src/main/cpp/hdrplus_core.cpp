@@ -284,6 +284,34 @@ void parallelForRows(int totalRows, Fn&& fn) {
     for (auto& w : workers) w.join();
 }
 
+// L1 cost between an 8x8-ish block of the reference at (rx0, ry0) and the alternate at (rx0+dx, ry0+dy).
+// Returns a huge value when the displaced block falls outside the image.
+float blockCostL1(const float* refImg, const float* altImg, int w, int h,
+                  int rx0, int ry0, int blockSize, int dx, int dy) {
+    const int ax0 = rx0 + dx;
+    const int ay0 = ry0 + dy;
+    if (ax0 < 0 || ay0 < 0 || ax0 + blockSize > w || ay0 + blockSize > h ||
+        rx0 < 0 || ry0 < 0 || rx0 + blockSize > w || ry0 + blockSize > h) {
+        return 1e30f;
+    }
+    float cost = 0.0f;
+    for (int j = 0; j < blockSize; ++j) {
+        const float* rRow = refImg + static_cast<size_t>(ry0 + j) * w + rx0;
+        const float* aRow = altImg + static_cast<size_t>(ay0 + j) * w + ax0;
+        for (int i = 0; i < blockSize; ++i) cost += std::fabs(rRow[i] - aRow[i]);
+    }
+    return cost;
+}
+
+inline int floorDiv(int a, int b) {
+    return (a >= 0) ? (a / b) : -((-a + b - 1) / b);
+}
+
+struct TileShift {
+    int16_t dx = 0;
+    int16_t dy = 0;
+};
+
 } // namespace
 
 uint16_t floatToHalf(float value) {
@@ -334,13 +362,18 @@ float halfToFloat(uint16_t h) {
     return out;
 }
 
-HdrPlusResult processRawBurstToLinearRgba16f(
+HdrPlusResult processRawBurst(
     const std::vector<RawFrameInput>& frames,
-    const HdrPlusParams& params
+    const HdrPlusParams& params,
+    const Rgba16fRowSink& sink
 ) {
     HdrPlusResult res;
     if (frames.empty() || params.width < 16 || params.height < 16) {
         res.errorMessage = "Empty burst or invalid dimensions";
+        return res;
+    }
+    if (!sink) {
+        res.errorMessage = "Missing output sink";
         return res;
     }
 
@@ -351,6 +384,12 @@ HdrPlusResult processRawBurstToLinearRgba16f(
     const int N = static_cast<int>(frames.size());
     const float whiteLevel = std::max(params.whiteLevel, 255.0f);
     const float invWhite = 1.0f / whiteLevel;
+    // Monochrome / NIR sensors (and the exotic per-pixel RGB arrangement) carry no colour mosaic:
+    // every photosite is the same channel, black levels are positional, and there is nothing to demosaic.
+    const bool mono = params.cfaPattern < 0 || params.cfaPattern > 3;
+    auto chanAt = [&](int x, int y) -> int {
+        return mono ? (((y & 1) << 1) | (x & 1)) : cfaChannelAt(x, y, params.cfaPattern);
+    };
 
     // 1. Build half-resolution Bayer-quad luma planes & select sharpest anchor frame
     std::vector<LumaPyramid> pyramids(N);
@@ -370,17 +409,99 @@ HdrPlusResult processRawBurstToLinearRgba16f(
         }
     }
 
-    // 2. Multi-frame Coarse-to-Fine Alignment + 2D DCT Wiener Frequency Merge
-    // Produces a normalized [0..~1.5+] merged Bayer plane in linear sensor units.
-    std::vector<float> mergedBayer(static_cast<size_t>(W) * H, 0.0f);
     const RawFrameInput& refFrame = frames[anchorIdx];
-    const QuadOffsets qOff = getQuadOffsets(params.cfaPattern);
+    const QuadOffsets qOff = getQuadOffsets(mono ? 0 : params.cfaPattern);
+    // Offsets of channel c inside a 2x2 quad. For mono sensors channel == position.
+    const int cOffX[4] = {mono ? 0 : qOff.rx, mono ? 1 : qOff.grx, mono ? 0 : qOff.gbx, mono ? 1 : qOff.bx};
+    const int cOffY[4] = {mono ? 0 : qOff.ry, mono ? 0 : qOff.gry, mono ? 1 : qOff.gby, mono ? 1 : qOff.by};
 
     float invRange[4];
     for (int c = 0; c < 4; ++c) {
         invRange[c] = 1.0f / std::max(1.0f, whiteLevel - params.blackLevel[c]);
     }
 
+    // 2. Alignment. Coarse-to-fine search on a non-overlapping 8x8-quad grid, then each half-step
+    // overlapping merge tile picks the best of its neighbouring grid vectors. All vectors are resolved
+    // before the merge so the pyramids can be released before the merged plane is allocated.
+    constexpr int kTile = 8;
+    constexpr int kStep = kTile / 2;
+    const int gridX = (halfW + kTile - 1) / kTile;
+    const int gridY = (halfH + kTile - 1) / kTile;
+    // Overlapping tiles start at quad -kStep so every quad is covered by exactly two tiles per axis.
+    const int otX = (halfW - 1) / kStep + 2;
+    const int otY = (halfH - 1) / kStep + 2;
+    std::vector<TileShift> tileShift;
+
+    if (N > 1) {
+        const LumaPyramid& refPyr = pyramids[anchorIdx];
+        std::vector<TileShift> gridShift(static_cast<size_t>(N) * gridX * gridY);
+        parallelForRows(gridY, [&](int gy0, int gy1) {
+            for (int gy = gy0; gy < gy1; ++gy) {
+                const int qy0 = std::min(gy * kTile, std::max(0, halfH - kTile));
+                for (int gx = 0; gx < gridX; ++gx) {
+                    const int qx0 = std::min(gx * kTile, std::max(0, halfW - kTile));
+                    for (int k = 0; k < N; ++k) {
+                        if (k == anchorIdx) continue;
+                        const LumaPyramid& altPyr = pyramids[k];
+                        int dx = 0, dy = 0;
+                        searchBlockL1(refPyr.lvl[2].data(), altPyr.lvl[2].data(),
+                                      refPyr.w[2], refPyr.h[2], qx0 / 4, qy0 / 4, 4, 0, 0, 4, dx, dy);
+                        searchBlockL1(refPyr.lvl[1].data(), altPyr.lvl[1].data(),
+                                      refPyr.w[1], refPyr.h[1], qx0 / 2, qy0 / 2, 6, dx * 2, dy * 2, 2, dx, dy);
+                        searchBlockL1(refPyr.lvl[0].data(), altPyr.lvl[0].data(),
+                                      refPyr.w[0], refPyr.h[0], qx0, qy0, kTile, dx * 2, dy * 2, 2, dx, dy);
+                        TileShift& ts = gridShift[(static_cast<size_t>(k) * gridY + gy) * gridX + gx];
+                        ts.dx = static_cast<int16_t>(dx);
+                        ts.dy = static_cast<int16_t>(dy);
+                    }
+                }
+            }
+        });
+
+        tileShift.resize(static_cast<size_t>(N) * otX * otY);
+        parallelForRows(otY, [&](int ty0, int ty1) {
+            for (int ty = ty0; ty < ty1; ++ty) {
+                const int oy = ty * kStep - kStep;
+                const int by = clampi(oy, 0, std::max(0, halfH - kTile));
+                const int gyLo = clampi(floorDiv(oy, kTile), 0, gridY - 1);
+                const int gyHi = clampi(floorDiv(oy, kTile) + 1, 0, gridY - 1);
+                for (int tx = 0; tx < otX; ++tx) {
+                    const int ox = tx * kStep - kStep;
+                    const int bx = clampi(ox, 0, std::max(0, halfW - kTile));
+                    const int gxLo = clampi(floorDiv(ox, kTile), 0, gridX - 1);
+                    const int gxHi = clampi(floorDiv(ox, kTile) + 1, 0, gridX - 1);
+                    for (int k = 0; k < N; ++k) {
+                        if (k == anchorIdx) continue;
+                        const LumaPyramid& altPyr = pyramids[k];
+                        const int gys[2] = {gyLo, gyHi};
+                        const int gxs[2] = {gxLo, gxHi};
+                        TileShift best = gridShift[(static_cast<size_t>(k) * gridY + gyLo) * gridX + gxLo];
+                        float bestCost = 1e31f;
+                        for (int a = 0; a < 2; ++a) {
+                            for (int b = 0; b < 2; ++b) {
+                                const TileShift cand = gridShift[(static_cast<size_t>(k) * gridY + gys[a]) * gridX + gxs[b]];
+                                const float cost = blockCostL1(refPyr.lvl[0].data(), altPyr.lvl[0].data(),
+                                                               refPyr.w[0], refPyr.h[0], bx, by, kTile, cand.dx, cand.dy);
+                                if (cost < bestCost) {
+                                    bestCost = cost;
+                                    best = cand;
+                                }
+                            }
+                        }
+                        tileShift[(static_cast<size_t>(k) * otY + ty) * otX + tx] = best;
+                    }
+                }
+            }
+        });
+    }
+
+    // Alignment pyramids (~1.3x a quarter-res float plane per frame) are no longer needed
+    pyramids.clear();
+    pyramids.shrink_to_fit();
+
+    // 3. 2D DCT Wiener frequency merge with half-overlapping, sin^2-windowed tiles (no block seams).
+    // Produces a normalized [0..~1.5+] merged Bayer plane in linear sensor units.
+    std::vector<float> mergedBayer(static_cast<size_t>(W) * H, 0.0f);
     std::atomic<uint64_t> totalFreqBins{0};
     std::atomic<uint64_t> rejectedFreqBins{0};
 
@@ -390,183 +511,146 @@ HdrPlusResult processRawBurstToLinearRgba16f(
                 const uint16_t* src = refFrame.data + static_cast<size_t>(y) * refFrame.rowStrideSamples;
                 float* dst = mergedBayer.data() + static_cast<size_t>(y) * W;
                 for (int x = 0; x < W; ++x) {
-                    const int c = cfaChannelAt(x, y, params.cfaPattern);
-                    const float norm = (static_cast<float>(src[x]) - params.blackLevel[c]) * invRange[c];
-                    dst[x] = norm;
+                    const int c = chanAt(x, y);
+                    dst[x] = (static_cast<float>(src[x]) - params.blackLevel[c]) * invRange[c];
                 }
             }
         });
     } else {
-        // Tile grid in Bayer-quad coordinates: 8x8 Bayer quads = 16x16 full-res pixels
-        constexpr int kTileQuads = 8;
-        const int tilesX = (halfW + kTileQuads - 1) / kTileQuads;
-        const int tilesY = (halfH + kTileQuads - 1) / kTileQuads;
-        const LumaPyramid& refPyr = pyramids[anchorIdx];
+        // sin^2 window: w(i) + w(i + 4) == 1, so two half-overlapping tiles per axis sum to exactly 1.
+        float win[kTile];
+        for (int i = 0; i < kTile; ++i) {
+            const float s = std::sin(kPi * (static_cast<float>(i) + 0.5f) / static_cast<float>(kTile));
+            win[i] = s * s;
+        }
 
-        const int cOffX[4] = {qOff.rx, qOff.grx, qOff.gbx, qOff.bx};
-        const int cOffY[4] = {qOff.ry, qOff.gry, qOff.gby, qOff.by};
+        // Even and odd tile rows overlap each other, so process them in two separate parallel phases:
+        // inside one phase, tile rows are a full tile apart and never touch the same output rows.
+        for (int phase = 0; phase < 2; ++phase) {
+            const int rowsInPhase = (otY - phase + 1) / 2;
+            parallelForRows(rowsInPhase, [&](int r0, int r1) {
+                uint64_t localBins = 0;
+                uint64_t localRejected = 0;
+                float refPatch[64];
+                float refDct[64];
+                float altPatch[64];
+                float altDct[64];
+                float accumDct[64];
+                float mergedPatch[64];
 
-        parallelForRows(tilesY, [&](int ty0, int ty1) {
-            uint64_t localBins = 0;
-            uint64_t localRejected = 0;
-            std::vector<int> dxAlt(N, 0);
-            std::vector<int> dyAlt(N, 0);
+                for (int r = r0; r < r1; ++r) {
+                    const int ty = r * 2 + phase;
+                    const int oy = ty * kStep - kStep;
+                    for (int tx = 0; tx < otX; ++tx) {
+                        const int ox = tx * kStep - kStep;
+                        for (int c = 0; c < 4; ++c) {
+                            const int cx = cOffX[c];
+                            const int cy = cOffY[c];
+                            const float blk = params.blackLevel[c];
+                            const float invR = invRange[c];
 
-            float refPatch[64];
-            float refDct[64];
-            float altPatch[64];
-            float altDct[64];
-            float accumDct[64];
-            float mergedPatch[64];
-
-            for (int ty = ty0; ty < ty1; ++ty) {
-                const int qy0 = std::min(ty * kTileQuads, std::max(0, halfH - kTileQuads));
-                for (int tx = 0; tx < tilesX; ++tx) {
-                    const int qx0 = std::min(tx * kTileQuads, std::max(0, halfW - kTileQuads));
-
-                    // Coarse-to-fine alignment for every alternate frame on this tile
-                    for (int k = 0; k < N; ++k) {
-                        if (k == anchorIdx) continue;
-                        const LumaPyramid& altPyr = pyramids[k];
-                        int dx = 0, dy = 0;
-                        // Level 2 (1/4 quads -> 1/8 full res)
-                        searchBlockL1(refPyr.lvl[2].data(), altPyr.lvl[2].data(),
-                                      refPyr.w[2], refPyr.h[2], qx0 / 4, qy0 / 4, 4, 0, 0, 4, dx, dy);
-                        // Level 1 (1/2 quads)
-                        searchBlockL1(refPyr.lvl[1].data(), altPyr.lvl[1].data(),
-                                      refPyr.w[1], refPyr.h[1], qx0 / 2, qy0 / 2, 6, dx * 2, dy * 2, 2, dx, dy);
-                        // Level 0 (full Bayer quads)
-                        searchBlockL1(refPyr.lvl[0].data(), altPyr.lvl[0].data(),
-                                      refPyr.w[0], refPyr.h[0], qx0, qy0, kTileQuads, dx * 2, dy * 2, 2, dx, dy);
-                        dxAlt[k] = dx;
-                        dyAlt[k] = dy;
-                    }
-
-                    // Merge each of the 4 Bayer sub-channels independently in 8x8 2D DCT domain
-                    for (int c = 0; c < 4; ++c) {
-                        const int ox = cOffX[c];
-                        const int oy = cOffY[c];
-                        const float blk = params.blackLevel[c];
-                        const float invR = invRange[c];
-
-                        float patchMean = 0.0f;
-                        for (int j = 0; j < 8; ++j) {
-                            const int py = clampi((qy0 + j) * 2 + oy, 0, H - 1);
-                            const uint16_t* row = refFrame.data + static_cast<size_t>(py) * refFrame.rowStrideSamples;
-                            for (int i = 0; i < 8; ++i) {
-                                const int px = clampi((qx0 + i) * 2 + ox, 0, W - 1);
-                                const float val = (static_cast<float>(row[px]) - blk) * invR;
-                                refPatch[j * 8 + i] = val;
-                                patchMean += std::max(0.0f, val);
-                            }
-                        }
-                        patchMean *= (1.0f / 64.0f);
-
-                        forwardDct8x8(refPatch, refDct);
-                        std::memcpy(accumDct, refDct, sizeof(accumDct));
-
-                        // Noise variance scaled to 8x8 DCT energy
-                        const float sigma2 = std::max(
-                            1e-7f,
-                            (params.noiseShotScale * patchMean + params.noiseReadVar) * params.wienerTau * 8.0f
-                        );
-
-                        for (int k = 0; k < N; ++k) {
-                            if (k == anchorIdx) continue;
-                            const RawFrameInput& altFrame = frames[k];
-                            const int adx = dxAlt[k];
-                            const int ady = dyAlt[k];
+                            float patchMean = 0.0f;
                             for (int j = 0; j < 8; ++j) {
-                                const int py = clampi((qy0 + ady + j) * 2 + oy, 0, H - 1);
-                                const uint16_t* row = altFrame.data + static_cast<size_t>(py) * altFrame.rowStrideSamples;
+                                const int py = clampi(oy + j, 0, halfH - 1) * 2 + cy;
+                                const uint16_t* row = refFrame.data + static_cast<size_t>(py) * refFrame.rowStrideSamples;
                                 for (int i = 0; i < 8; ++i) {
-                                    const int px = clampi((qx0 + adx + i) * 2 + ox, 0, W - 1);
-                                    altPatch[j * 8 + i] = (static_cast<float>(row[px]) - blk) * invR;
+                                    const int px = clampi(ox + i, 0, halfW - 1) * 2 + cx;
+                                    const float val = (static_cast<float>(row[px]) - blk) * invR;
+                                    refPatch[j * 8 + i] = val;
+                                    patchMean += std::max(0.0f, val);
                                 }
                             }
-                            forwardDct8x8(altPatch, altDct);
+                            patchMean *= (1.0f / 64.0f);
 
-                            for (int b = 0; b < 64; ++b) {
-                                const float diff = altDct[b] - refDct[b];
-                                const float d2 = diff * diff;
-                                // Wiener shrinkage: weight approaches 1 (reject alt) when d2 >> sigma2
-                                const float rejectW = d2 / (d2 + sigma2);
-                                const float acceptW = 1.0f - rejectW;
-                                accumDct[b] += refDct[b] + acceptW * diff;
-                                localBins++;
-                                if (rejectW > 0.65f) localRejected++;
+                            forwardDct8x8(refPatch, refDct);
+                            std::memcpy(accumDct, refDct, sizeof(accumDct));
+
+                            // Noise variance scaled to 8x8 DCT energy
+                            const float sigma2 = std::max(
+                                1e-7f,
+                                (params.noiseShotScale * patchMean + params.noiseReadVar) * params.wienerTau * 8.0f
+                            );
+
+                            for (int k = 0; k < N; ++k) {
+                                if (k == anchorIdx) continue;
+                                const RawFrameInput& altFrame = frames[k];
+                                const TileShift ts = tileShift[(static_cast<size_t>(k) * otY + ty) * otX + tx];
+                                for (int j = 0; j < 8; ++j) {
+                                    const int py = clampi(oy + ts.dy + j, 0, halfH - 1) * 2 + cy;
+                                    const uint16_t* row = altFrame.data + static_cast<size_t>(py) * altFrame.rowStrideSamples;
+                                    for (int i = 0; i < 8; ++i) {
+                                        const int px = clampi(ox + ts.dx + i, 0, halfW - 1) * 2 + cx;
+                                        altPatch[j * 8 + i] = (static_cast<float>(row[px]) - blk) * invR;
+                                    }
+                                }
+                                forwardDct8x8(altPatch, altDct);
+
+                                for (int b = 0; b < 64; ++b) {
+                                    const float diff = altDct[b] - refDct[b];
+                                    const float d2 = diff * diff;
+                                    // Wiener shrinkage: weight approaches 1 (reject alt) when d2 >> sigma2
+                                    const float rejectW = d2 / (d2 + sigma2);
+                                    accumDct[b] += refDct[b] + (1.0f - rejectW) * diff;
+                                    localBins++;
+                                    if (rejectW > 0.65f) localRejected++;
+                                }
                             }
-                        }
 
-                        const float invN = 1.0f / static_cast<float>(N);
-                        for (int b = 0; b < 64; ++b) accumDct[b] *= invN;
-                        inverseDct8x8(accumDct, mergedPatch);
+                            const float invN = 1.0f / static_cast<float>(N);
+                            for (int b = 0; b < 64; ++b) accumDct[b] *= invN;
+                            inverseDct8x8(accumDct, mergedPatch);
 
-                        for (int j = 0; j < 8; ++j) {
-                            const int qy = ty * kTileQuads + j;
-                            if (qy >= halfH) continue;
-                            const int py = qy * 2 + oy;
-                            const int patchRow = (qy - qy0);
-                            if (patchRow < 0 || patchRow >= 8) continue;
-                            for (int i = 0; i < 8; ++i) {
-                                const int qx = tx * kTileQuads + i;
-                                if (qx >= halfW) continue;
-                                const int px = qx * 2 + ox;
-                                const int patchCol = (qx - qx0);
-                                if (patchCol < 0 || patchCol >= 8) continue;
-                                mergedBayer[static_cast<size_t>(py) * W + px] =
-                                    std::max(0.0f, mergedPatch[patchRow * 8 + patchCol]);
+                            for (int j = 0; j < 8; ++j) {
+                                const int qy = oy + j;
+                                if (qy < 0 || qy >= halfH) continue;
+                                float* dstRow = mergedBayer.data() + static_cast<size_t>(qy * 2 + cy) * W;
+                                for (int i = 0; i < 8; ++i) {
+                                    const int qx = ox + i;
+                                    if (qx < 0 || qx >= halfW) continue;
+                                    dstRow[qx * 2 + cx] += win[j] * win[i] * std::max(0.0f, mergedPatch[j * 8 + i]);
+                                }
                             }
                         }
                     }
                 }
-            }
-            totalFreqBins.fetch_add(localBins, std::memory_order_relaxed);
-            rejectedFreqBins.fetch_add(localRejected, std::memory_order_relaxed);
-        });
+                totalFreqBins.fetch_add(localBins, std::memory_order_relaxed);
+                rejectedFreqBins.fetch_add(localRejected, std::memory_order_relaxed);
+            });
+        }
     }
+    tileShift.clear();
+    tileShift.shrink_to_fit();
 
-    // Alignment pyramids (~1.3x a quarter-res float plane per frame) are no longer needed
-    pyramids.clear();
-    pyramids.shrink_to_fit();
-
-    // 3. Apply Lens Shading Correction + Preserve Raw Saturation Mask for Highlight Reconstruction
-    // Normalize WB gains relative to minimum gain so highlights stay >= 1.0 in linear light!
+    // 4. Lens shading correction + white balance, in place.
+    // Normalize WB gains relative to minimum gain so highlights stay >= 1.0 in linear light.
     const float rawWbR = std::max(0.25f, params.wbGains[0]);
     const float rawWbG = std::max(0.25f, params.wbGains[1]);
     const float rawWbB = std::max(0.25f, params.wbGains[2]);
     const float minWb = std::min(rawWbR, std::min(rawWbG, rawWbB));
-    const float wbR = rawWbR / minWb;
-    const float wbG = rawWbG / minWb;
-    const float wbB = rawWbB / minWb;
-
-    // Track unscaled pre-WB sensor values for smooth magenta-free highlight reconstruction
-    std::vector<float> bayerCal(static_cast<size_t>(W) * H);
+    const float wbR = mono ? 1.0f : rawWbR / minWb;
+    const float wbG = mono ? 1.0f : rawWbG / minWb;
+    const float wbB = mono ? 1.0f : rawWbB / minWb;
     const float invWm1 = 1.0f / std::max(1, W - 1);
     const float invHm1 = 1.0f / std::max(1, H - 1);
 
     parallelForRows(H, [&](int y0, int y1) {
         for (int y = y0; y < y1; ++y) {
             const float v = static_cast<float>(y) * invHm1;
-            const float* src = mergedBayer.data() + static_cast<size_t>(y) * W;
-            float* dst = bayerCal.data() + static_cast<size_t>(y) * W;
+            float* row = mergedBayer.data() + static_cast<size_t>(y) * W;
             for (int x = 0; x < W; ++x) {
-                const int c = cfaChannelAt(x, y, params.cfaPattern);
+                const int c = chanAt(x, y);
                 const float lsc = sampleLsc(params.lensShadingMap, params.lscWidth, params.lscHeight,
                                             static_cast<float>(x) * invWm1, v, c);
                 const float gain = (c == 0) ? wbR : ((c == 3) ? wbB : wbG);
-                float val = std::max(0.0f, src[x]) * lsc * gain;
+                float val = std::max(0.0f, row[x]) * lsc * gain;
                 if (!std::isfinite(val)) val = 0.0f;
-                dst[x] = val;
+                row[x] = val;
             }
         }
     });
+    const std::vector<float>& bayerCal = mergedBayer;
 
-    // Release uncalibrated Bayer plane immediately to keep peak RAM low
-    mergedBayer.clear();
-    mergedBayer.shrink_to_fit();
-
-    // 4. Edge-Aware Malvar-He-Cutler 5x5 Demosaicing + Highlight Reconstruction + CCM
+    // 5. Pointwise Malvar-He-Cutler 5x5 demosaic + highlight reconstruction + CCM.
     // Row-normalize CCM so neutral white stays neutral
     float ccm[9];
     for (int r = 0; r < 3; ++r) {
@@ -574,168 +658,86 @@ HdrPlusResult processRawBurstToLinearRgba16f(
         const float inv = (std::fabs(sum) > 1e-4f) ? (1.0f / sum) : 1.0f;
         for (int k = 0; k < 3; ++k) ccm[r * 3 + k] = params.ccm[r * 3 + k] * inv;
     }
-
-    std::vector<float> linearRgb(static_cast<size_t>(W) * H * 3);
-
     auto at = [&](int x, int y) -> float {
         return bayerCal[static_cast<size_t>(clampi(y, 0, H - 1)) * W + clampi(x, 0, W - 1)];
     };
-
     const float satThresh = 0.96f; // channel clip threshold in pre-WB normalized units
 
-    parallelForRows(H, [&](int y0, int y1) {
-        for (int y = y0; y < y1; ++y) {
-            float* outRow = linearRgb.data() + static_cast<size_t>(y) * W * 3;
-            for (int x = 0; x < W; ++x) {
-                const int c = cfaChannelAt(x, y, params.cfaPattern);
-                const float p = at(x, y);
-                float R = 0.0f, G = 0.0f, B = 0.0f;
-
-                if (c == 0 || c == 3) {
-                    // At R (0) or B (3) site
-                    const float gH = at(x - 1, y) + at(x + 1, y);
-                    const float gV = at(x, y - 1) + at(x, y + 1);
-                    const float cCross = at(x - 2, y) + at(x + 2, y) + at(x, y - 2) + at(x, y + 2);
-                    const float gEst = (4.0f * p + 2.0f * (gH + gV) - cCross) * 0.125f;
-
-                    const float diag = at(x - 1, y - 1) + at(x + 1, y - 1) + at(x - 1, y + 1) + at(x + 1, y + 1);
-                    const float oppEst = (6.0f * p + 2.0f * diag - 1.5f * cCross) * 0.125f;
-
-                    if (c == 0) {
-                        R = p;
-                        G = std::max(0.0f, gEst);
-                        B = std::max(0.0f, oppEst);
-                    } else {
-                        R = std::max(0.0f, oppEst);
-                        G = std::max(0.0f, gEst);
-                        B = p;
-                    }
-                } else {
-                    // At Gr (1) or Gb (2) site
-                    const float horiz = at(x - 1, y) + at(x + 1, y);
-                    const float vert = at(x, y - 1) + at(x, y + 1);
-                    const float dDiag = at(x - 1, y - 1) + at(x + 1, y - 1) + at(x - 1, y + 1) + at(x + 1, y + 1);
-                    const float h2 = at(x - 2, y) + at(x + 2, y);
-                    const float v2 = at(x, y - 2) + at(x, y + 2);
-
-                    const float estH = (5.0f * p + 4.0f * horiz - dDiag - h2 + 0.5f * v2) * 0.125f;
-                    const float estV = (5.0f * p + 4.0f * vert - dDiag - v2 + 0.5f * h2) * 0.125f;
-
-                    G = p;
-                    if (c == 1) {
-                        // Gr: R is horizontal neighbors, B is vertical neighbors
-                        R = std::max(0.0f, estH);
-                        B = std::max(0.0f, estV);
-                    } else {
-                        // Gb: B is horizontal neighbors, R is vertical neighbors
-                        R = std::max(0.0f, estV);
-                        B = std::max(0.0f, estH);
-                    }
-                }
-
-                // Smooth highlight desaturation when green saturates so bright lights stay white (no pink cast)
-                const float preR = R / wbR;
-                const float preG = G / wbG;
-                const float preB = B / wbB;
-                const float maxPre = std::max(preR, std::max(preG, preB));
-                if (maxPre > satThresh) {
-                    const float blend = clampf((maxPre - satThresh) / (1.0f - satThresh + 0.08f), 0.0f, 1.0f);
-                    const float lumPeak = std::max(R, std::max(G, B));
-                    R = R + blend * (lumPeak - R);
-                    G = G + blend * (lumPeak - G);
-                    B = B + blend * (lumPeak - B);
-                }
-
-                // Sensor RGB -> Linear sRGB via CCM
-                const float lr = std::max(0.0f, ccm[0] * R + ccm[1] * G + ccm[2] * B);
-                const float lg = std::max(0.0f, ccm[3] * R + ccm[4] * G + ccm[5] * B);
-                const float lb = std::max(0.0f, ccm[6] * R + ccm[7] * G + ccm[8] * B);
-
-                outRow[x * 3 + 0] = lr;
-                outRow[x * 3 + 1] = lg;
-                outRow[x * 3 + 2] = lb;
+    auto demosaicAt = [&](int x, int y, float* out) {
+        const float p = at(x, y);
+        if (mono) {
+            out[0] = out[1] = out[2] = p;
+            return;
+        }
+        const int c = cfaChannelAt(x, y, params.cfaPattern);
+        float R = 0.0f, G = 0.0f, B = 0.0f;
+        if (c == 0 || c == 3) {
+            const float gH = at(x - 1, y) + at(x + 1, y);
+            const float gV = at(x, y - 1) + at(x, y + 1);
+            const float cCross = at(x - 2, y) + at(x + 2, y) + at(x, y - 2) + at(x, y + 2);
+            const float gEst = (4.0f * p + 2.0f * (gH + gV) - cCross) * 0.125f;
+            const float diag = at(x - 1, y - 1) + at(x + 1, y - 1) + at(x - 1, y + 1) + at(x + 1, y + 1);
+            const float oppEst = (6.0f * p + 2.0f * diag - 1.5f * cCross) * 0.125f;
+            if (c == 0) {
+                R = p;
+                G = std::max(0.0f, gEst);
+                B = std::max(0.0f, oppEst);
+            } else {
+                R = std::max(0.0f, oppEst);
+                G = std::max(0.0f, gEst);
+                B = p;
+            }
+        } else {
+            const float horiz = at(x - 1, y) + at(x + 1, y);
+            const float vert = at(x, y - 1) + at(x, y + 1);
+            const float dDiag = at(x - 1, y - 1) + at(x + 1, y - 1) + at(x - 1, y + 1) + at(x + 1, y + 1);
+            const float h2 = at(x - 2, y) + at(x + 2, y);
+            const float v2 = at(x, y - 2) + at(x, y + 2);
+            const float estH = (5.0f * p + 4.0f * horiz - dDiag - h2 + 0.5f * v2) * 0.125f;
+            const float estV = (5.0f * p + 4.0f * vert - dDiag - v2 + 0.5f * h2) * 0.125f;
+            G = p;
+            if (c == 1) {
+                R = std::max(0.0f, estH); // Gr: R horizontal, B vertical
+                B = std::max(0.0f, estV);
+            } else {
+                R = std::max(0.0f, estV); // Gb: B horizontal, R vertical
+                B = std::max(0.0f, estH);
             }
         }
-    });
 
-    bayerCal.clear();
-    bayerCal.shrink_to_fit();
+        // Smooth highlight desaturation when a channel saturates so bright lights stay white (no pink cast)
+        const float maxPre = std::max(R / wbR, std::max(G / wbG, B / wbB));
+        if (maxPre > satThresh) {
+            const float blend = clampf((maxPre - satThresh) / (1.0f - satThresh + 0.08f), 0.0f, 1.0f);
+            const float lumPeak = std::max(R, std::max(G, B));
+            R = R + blend * (lumPeak - R);
+            G = G + blend * (lumPeak - G);
+            B = B + blend * (lumPeak - B);
+        }
 
-    // 5. Light Shadow-Weighted YCbCr Chroma Denoise (eliminates deep-shadow color blotches)
-    if (params.chromaDenoiseStrength > 0.01f) {
-        const float cStrength = clampf(params.chromaDenoiseStrength, 0.0f, 1.0f);
-        std::vector<float> chromaClean(linearRgb.size());
-        parallelForRows(H, [&](int y0, int y1) {
-            for (int y = y0; y < y1; ++y) {
-                for (int x = 0; x < W; ++x) {
-                    const size_t idx = (static_cast<size_t>(y) * W + x) * 3;
-                    const float r0 = linearRgb[idx + 0];
-                    const float g0 = linearRgb[idx + 1];
-                    const float b0 = linearRgb[idx + 2];
-                    const float y0Lum = 0.2126f * r0 + 0.7152f * g0 + 0.0722f * b0;
-                    // Only filter deep shadows / mid-shadows where sensor chroma noise lives
-                    const float shadowMask = clampf(1.0f - y0Lum / 0.22f, 0.0f, 1.0f) * cStrength;
-                    if (shadowMask <= 0.02f || x < 2 || x >= W - 2 || y < 2 || y >= H - 2) {
-                        chromaClean[idx + 0] = r0;
-                        chromaClean[idx + 1] = g0;
-                        chromaClean[idx + 2] = b0;
-                        continue;
-                    }
-                    float sumCb = 0.0f, sumCr = 0.0f, sumW = 0.0f;
-                    for (int dy = -2; dy <= 2; dy += 2) {
-                        for (int dx = -2; dx <= 2; dx += 2) {
-                            const size_t nIdx = (static_cast<size_t>(y + dy) * W + (x + dx)) * 3;
-                            const float nr = linearRgb[nIdx + 0];
-                            const float ng = linearRgb[nIdx + 1];
-                            const float nb = linearRgb[nIdx + 2];
-                            const float ny = 0.2126f * nr + 0.7152f * ng + 0.0722f * nb;
-                            const float dl = ny - y0Lum;
-                            const float w = std::exp(-(dl * dl) / (0.0004f + 0.02f * y0Lum * y0Lum));
-                            sumCb += w * (nb - ny);
-                            sumCr += w * (nr - ny);
-                            sumW += w;
-                        }
-                    }
-                    const float invW = 1.0f / std::max(1e-5f, sumW);
-                    const float avgCb = sumCb * invW;
-                    const float avgCr = sumCr * invW;
-                    const float curCb = b0 - y0Lum;
-                    const float curCr = r0 - y0Lum;
-                    const float newCb = curCb + shadowMask * (avgCb - curCb);
-                    const float newCr = curCr + shadowMask * (avgCr - curCr);
+        out[0] = std::max(0.0f, ccm[0] * R + ccm[1] * G + ccm[2] * B);
+        out[1] = std::max(0.0f, ccm[3] * R + ccm[4] * G + ccm[5] * B);
+        out[2] = std::max(0.0f, ccm[6] * R + ccm[7] * G + ccm[8] * B);
+    };
 
-                    const float nr = std::max(0.0f, y0Lum + newCr);
-                    const float nb = std::max(0.0f, y0Lum + newCb);
-                    const float ng = std::max(0.0f, (y0Lum - 0.2126f * nr - 0.0722f * nb) / 0.7152f);
-                    chromaClean[idx + 0] = nr;
-                    chromaClean[idx + 1] = ng;
-                    chromaClean[idx + 2] = nb;
-                }
-            }
-        });
-        linearRgb.swap(chromaClean);
-    }
-
-    // 6. Scene-Referred Exposure Normalization + Local Shadow Recovery (preserving L > 1.0 highlights!)
-    // Build a coarse 1/16 log-luminance map for natural local shadow lift without halos.
+    // 6. Coarse 1/16 log-luminance map from point samples (for exposure and local shadow lift)
     const int gridW = std::max(4, W / 16);
     const int gridH = std::max(4, H / 16);
     std::vector<float> coarseLogLum(static_cast<size_t>(gridW) * gridH, 0.0f);
     double sumLogLum = 0.0;
-    int logCount = 0;
-
     for (int gy = 0; gy < gridH; ++gy) {
         const int py = clampi(gy * 16 + 8, 0, H - 1);
         for (int gx = 0; gx < gridW; ++gx) {
             const int px = clampi(gx * 16 + 8, 0, W - 1);
-            const size_t idx = (static_cast<size_t>(py) * W + px) * 3;
-            const float lum = 0.2126f * linearRgb[idx] + 0.7152f * linearRgb[idx + 1] + 0.0722f * linearRgb[idx + 2];
+            float rgb[3];
+            demosaicAt(px, py, rgb);
+            const float lum = 0.2126f * rgb[0] + 0.7152f * rgb[1] + 0.0722f * rgb[2];
             const float ll = std::log2(std::max(1e-4f, lum));
             coarseLogLum[static_cast<size_t>(gy) * gridW + gx] = ll;
             sumLogLum += ll;
-            logCount++;
         }
     }
+    const int logCount = gridW * gridH;
 
     // Smooth coarse log-luminance map (2-pass separable box blur)
     std::vector<float> smoothLog(coarseLogLum.size());
@@ -743,115 +745,154 @@ HdrPlusResult processRawBurstToLinearRgba16f(
         for (int y = 0; y < gridH; ++y) {
             for (int x = 0; x < gridW; ++x) {
                 float s = 0.0f;
-                int cnt = 0;
-                for (int d = -2; d <= 2; ++d) {
-                    const int nx = clampi(x + d, 0, gridW - 1);
-                    s += coarseLogLum[static_cast<size_t>(y) * gridW + nx];
-                    cnt++;
-                }
-                smoothLog[static_cast<size_t>(y) * gridW + x] = s / static_cast<float>(cnt);
+                for (int d = -2; d <= 2; ++d) s += coarseLogLum[static_cast<size_t>(y) * gridW + clampi(x + d, 0, gridW - 1)];
+                smoothLog[static_cast<size_t>(y) * gridW + x] = s / 5.0f;
             }
         }
         for (int y = 0; y < gridH; ++y) {
             for (int x = 0; x < gridW; ++x) {
                 float s = 0.0f;
-                int cnt = 0;
-                for (int d = -2; d <= 2; ++d) {
-                    const int ny = clampi(y + d, 0, gridH - 1);
-                    s += smoothLog[static_cast<size_t>(ny) * gridW + x];
-                    cnt++;
-                }
-                coarseLogLum[static_cast<size_t>(y) * gridW + x] = s / static_cast<float>(cnt);
+                for (int d = -2; d <= 2; ++d) s += smoothLog[static_cast<size_t>(clampi(y + d, 0, gridH - 1)) * gridW + x];
+                coarseLogLum[static_cast<size_t>(y) * gridW + x] = s / 5.0f;
             }
         }
     }
 
     // Auto-exposure anchor: params.exposureScale already compensates intentional HDR+ burst underexposure.
-    // Measure scene geometric mean AFTER exposureScale so we never double-gain into washed-out highlights!
+    // Measure scene geometric mean AFTER exposureScale so we never double-gain into washed-out highlights.
     const float expScale = clampf(params.exposureScale, 0.25f, 4.0f);
     const float geoMeanLum = std::exp2(static_cast<float>(sumLogLum / std::max(1, logCount)));
     const float exposedGeoMean = geoMeanLum * expScale;
-    // Target 0.145 linear middle grey (~0.42 sRGB): rich film density with preserved highlight headroom > 1.0.
+    // Target 0.145 linear middle grey (~0.42 sRGB), shifted by the user's own exposure bias.
     const float targetGrey = 0.145f * std::exp2(clampf(params.targetEvBias, -3.0f, 3.0f));
     const float autoGain = clampf(targetGrey / std::max(0.035f, exposedGeoMean), 0.68f, 1.48f);
     const float globalScale = expScale * autoGain;
     const float shadowBoost = clampf(params.shadowBoost, 0.0f, 1.0f);
+    const bool denoise = !mono && params.chromaDenoiseStrength > 0.01f;
+    const float cStrength = clampf(params.chromaDenoiseStrength, 0.0f, 1.0f);
 
-    // 7. Pack into Canonical RGBA16F + Sanity Audit
+    // 7. Strip pass: demosaic (with a 2-row apron) -> shadow chroma denoise -> exposure -> RGBA16F -> sink
     res.width = W;
     res.height = H;
     res.anchorFrameIndex = anchorIdx;
     res.mergedFrames = N;
     const uint64_t bins = totalFreqBins.load();
     res.alignmentRejectionRatio = bins > 0 ? static_cast<float>(rejectedFreqBins.load()) / static_cast<float>(bins) : 0.0f;
-    res.rgba16f.resize(static_cast<size_t>(W) * H * 4);
 
     std::atomic<int> nanCount{0};
     std::atomic<uint64_t> clippedCount{0};
     std::atomic<double> lumAccum{0.0};
     std::atomic<float> peakLum{0.0f};
+    std::atomic<bool> sinkFailed{false};
 
+    constexpr int kStrip = 32;
+    constexpr int kApron = 2;
     const float inv16 = 1.0f / 16.0f;
     parallelForRows(H, [&](int y0, int y1) {
         int localNans = 0;
         uint64_t localClipped = 0;
         double localLumSum = 0.0;
         float localPeak = 0.0f;
+        std::vector<float> rgbBuf(static_cast<size_t>(kStrip + 2 * kApron) * W * 3);
+        std::vector<uint16_t> outBuf(static_cast<size_t>(kStrip) * W * 4);
 
-        for (int y = y0; y < y1; ++y) {
-            const float fy = clampf(y * inv16 - 0.5f, 0.0f, static_cast<float>(gridH - 1));
-            const int gy0 = static_cast<int>(fy);
-            const int gy1 = std::min(gy0 + 1, gridH - 1);
-            const float ty = fy - gy0;
+        for (int s0 = y0; s0 < y1 && !sinkFailed.load(std::memory_order_relaxed); s0 += kStrip) {
+            const int s1 = std::min(y1, s0 + kStrip);
+            const int r0 = std::max(0, s0 - kApron);
+            const int r1 = std::min(H, s1 + kApron);
+            for (int y = r0; y < r1; ++y) {
+                float* dst = rgbBuf.data() + static_cast<size_t>(y - r0) * W * 3;
+                for (int x = 0; x < W; ++x) demosaicAt(x, y, dst + x * 3);
+            }
+            auto rgbAt = [&](int x, int y) -> const float* {
+                return rgbBuf.data() + (static_cast<size_t>(y - r0) * W + x) * 3;
+            };
 
-            for (int x = 0; x < W; ++x) {
-                const float fx = clampf(x * inv16 - 0.5f, 0.0f, static_cast<float>(gridW - 1));
-                const int gx0 = static_cast<int>(fx);
-                const int gx1 = std::min(gx0 + 1, gridW - 1);
-                const float tx = fx - gx0;
+            for (int y = s0; y < s1; ++y) {
+                const float fy = clampf(y * inv16 - 0.5f, 0.0f, static_cast<float>(gridH - 1));
+                const int gy0 = static_cast<int>(fy);
+                const int gy1 = std::min(gy0 + 1, gridH - 1);
+                const float ty = fy - gy0;
+                uint16_t* outRow = outBuf.data() + static_cast<size_t>(y - s0) * W * 4;
 
-                const float l00 = coarseLogLum[static_cast<size_t>(gy0) * gridW + gx0];
-                const float l10 = coarseLogLum[static_cast<size_t>(gy0) * gridW + gx1];
-                const float l01 = coarseLogLum[static_cast<size_t>(gy1) * gridW + gx0];
-                const float l11 = coarseLogLum[static_cast<size_t>(gy1) * gridW + gx1];
-                const float baseLog = (l00 + tx * (l10 - l00)) * (1.0f - ty) + (l01 + tx * (l11 - l01)) * ty;
-                const float baseLum = std::exp2(baseLog) * globalScale;
+                for (int x = 0; x < W; ++x) {
+                    const float* px = rgbAt(x, y);
+                    float r = px[0], g = px[1], b = px[2];
 
-                // Gentle deep-shadow rescue ONLY below 0.16 linear so blacks stay rich and punchy like film!
-                float localGain = 1.0f;
-                if (shadowBoost > 0.01f && baseLum < 0.16f) {
-                    const float deficit = clampf((0.16f - baseLum) / 0.16f, 0.0f, 1.0f);
-                    localGain = 1.0f + shadowBoost * 0.52f * deficit * deficit;
+                    // Light shadow-weighted YCbCr chroma denoise (removes deep-shadow colour blotches)
+                    if (denoise && x >= 2 && x < W - 2 && y >= 2 && y < H - 2) {
+                        const float y0Lum = 0.2126f * r + 0.7152f * g + 0.0722f * b;
+                        const float shadowMask = clampf(1.0f - y0Lum / 0.22f, 0.0f, 1.0f) * cStrength;
+                        if (shadowMask > 0.02f) {
+                            float sumCb = 0.0f, sumCr = 0.0f, sumW = 0.0f;
+                            for (int dy = -2; dy <= 2; dy += 2) {
+                                for (int dx = -2; dx <= 2; dx += 2) {
+                                    const float* n = rgbAt(x + dx, y + dy);
+                                    const float ny = 0.2126f * n[0] + 0.7152f * n[1] + 0.0722f * n[2];
+                                    const float dl = ny - y0Lum;
+                                    const float w = std::exp(-(dl * dl) / (0.0004f + 0.02f * y0Lum * y0Lum));
+                                    sumCb += w * (n[2] - ny);
+                                    sumCr += w * (n[0] - ny);
+                                    sumW += w;
+                                }
+                            }
+                            const float invW = 1.0f / std::max(1e-5f, sumW);
+                            const float curCb = b - y0Lum;
+                            const float curCr = r - y0Lum;
+                            const float newCb = curCb + shadowMask * (sumCb * invW - curCb);
+                            const float newCr = curCr + shadowMask * (sumCr * invW - curCr);
+                            r = std::max(0.0f, y0Lum + newCr);
+                            b = std::max(0.0f, y0Lum + newCb);
+                            g = std::max(0.0f, (y0Lum - 0.2126f * r - 0.0722f * b) / 0.7152f);
+                        }
+                    }
+
+                    const float fx = clampf(x * inv16 - 0.5f, 0.0f, static_cast<float>(gridW - 1));
+                    const int gx0 = static_cast<int>(fx);
+                    const int gx1 = std::min(gx0 + 1, gridW - 1);
+                    const float tx = fx - gx0;
+                    const float l00 = coarseLogLum[static_cast<size_t>(gy0) * gridW + gx0];
+                    const float l10 = coarseLogLum[static_cast<size_t>(gy0) * gridW + gx1];
+                    const float l01 = coarseLogLum[static_cast<size_t>(gy1) * gridW + gx0];
+                    const float l11 = coarseLogLum[static_cast<size_t>(gy1) * gridW + gx1];
+                    const float baseLog = (l00 + tx * (l10 - l00)) * (1.0f - ty) + (l01 + tx * (l11 - l01)) * ty;
+                    const float baseLum = std::exp2(baseLog) * globalScale;
+
+                    // Gentle deep-shadow rescue ONLY below 0.16 linear so blacks stay rich like film
+                    float localGain = 1.0f;
+                    if (shadowBoost > 0.01f && baseLum < 0.16f) {
+                        const float deficit = clampf((0.16f - baseLum) / 0.16f, 0.0f, 1.0f);
+                        localGain = 1.0f + shadowBoost * 0.52f * deficit * deficit;
+                    }
+                    const float scale = globalScale * localGain;
+                    r *= scale;
+                    g *= scale;
+                    b *= scale;
+
+                    if (!std::isfinite(r) || !std::isfinite(g) || !std::isfinite(b)) {
+                        localNans++;
+                        r = std::isfinite(r) ? r : 0.0f;
+                        g = std::isfinite(g) ? g : 0.0f;
+                        b = std::isfinite(b) ? b : 0.0f;
+                    }
+                    // Cap well above 1.0 to prevent FP16 overflow while preserving halation headroom
+                    r = clampf(r, 0.0f, 8.0f);
+                    g = clampf(g, 0.0f, 8.0f);
+                    b = clampf(b, 0.0f, 8.0f);
+
+                    const float lum = 0.2126f * r + 0.7152f * g + 0.0722f * b;
+                    localLumSum += lum;
+                    if (lum > localPeak) localPeak = lum;
+                    if (lum > 1.0f) localClipped++;
+
+                    outRow[x * 4 + 0] = floatToHalf(r);
+                    outRow[x * 4 + 1] = floatToHalf(g);
+                    outRow[x * 4 + 2] = floatToHalf(b);
+                    outRow[x * 4 + 3] = 0x3C00u; // 1.0h
                 }
-
-                const float scale = globalScale * localGain;
-                const size_t sIdx = (static_cast<size_t>(y) * W + x) * 3;
-                float r = linearRgb[sIdx + 0] * scale;
-                float g = linearRgb[sIdx + 1] * scale;
-                float b = linearRgb[sIdx + 2] * scale;
-
-                if (!std::isfinite(r) || !std::isfinite(g) || !std::isfinite(b)) {
-                    localNans++;
-                    r = std::isfinite(r) ? r : 0.0f;
-                    g = std::isfinite(g) ? g : 0.0f;
-                    b = std::isfinite(b) ? b : 0.0f;
-                }
-
-                // Cap extreme values well above 1.0 (e.g., 8.0) to prevent FP16 overflow while preserving true halation headroom
-                r = clampf(r, 0.0f, 8.0f);
-                g = clampf(g, 0.0f, 8.0f);
-                b = clampf(b, 0.0f, 8.0f);
-
-                const float lum = 0.2126f * r + 0.7152f * g + 0.0722f * b;
-                localLumSum += lum;
-                if (lum > localPeak) localPeak = lum;
-                if (lum > 1.0f) localClipped++;
-
-                const size_t dIdx = (static_cast<size_t>(y) * W + x) * 4;
-                res.rgba16f[dIdx + 0] = floatToHalf(r);
-                res.rgba16f[dIdx + 1] = floatToHalf(g);
-                res.rgba16f[dIdx + 2] = floatToHalf(b);
-                res.rgba16f[dIdx + 3] = 0x3C00u; // 1.0h
+            }
+            if (!sink(s0, s1 - s0, outBuf.data())) {
+                sinkFailed.store(true, std::memory_order_relaxed);
             }
         }
 
@@ -863,12 +904,33 @@ HdrPlusResult processRawBurstToLinearRgba16f(
         while (localPeak > oldPeak && !peakLum.compare_exchange_weak(oldPeak, localPeak, std::memory_order_relaxed)) {}
     });
 
+    if (sinkFailed.load()) {
+        res.errorMessage = "Output sink failed";
+        return res;
+    }
     const double totalPx = static_cast<double>(W) * H;
     res.nanPixelCount = nanCount.load();
     res.meanLuminance = static_cast<float>(lumAccum.load() / std::max(1.0, totalPx));
     res.peakLuminance = peakLum.load();
     res.clippedWhiteRatio = static_cast<float>(clippedCount.load() / std::max(1.0, totalPx));
     res.ok = true;
+    return res;
+}
+
+HdrPlusResult processRawBurstToLinearRgba16f(
+    const std::vector<RawFrameInput>& frames,
+    const HdrPlusParams& params
+) {
+    std::vector<uint16_t> image;
+    const int W = params.width & ~1;
+    if (W > 0 && params.height > 0) image.resize(static_cast<size_t>(W) * (params.height & ~1) * 4);
+    auto sink = [&](int y0, int rows, const uint16_t* rgba) -> bool {
+        std::memcpy(image.data() + static_cast<size_t>(y0) * W * 4, rgba,
+                    static_cast<size_t>(rows) * W * 4 * sizeof(uint16_t));
+        return true;
+    };
+    HdrPlusResult res = processRawBurst(frames, params, sink);
+    if (res.ok) res.rgba16f = std::move(image);
     return res;
 }
 

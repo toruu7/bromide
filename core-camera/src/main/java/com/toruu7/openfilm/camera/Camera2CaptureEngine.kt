@@ -44,6 +44,8 @@ import com.toruu7.openfilm.contract.DeviceCapabilityReport
 import com.toruu7.openfilm.contract.FallbackReason
 import com.toruu7.openfilm.contract.LensDescriptor
 import com.toruu7.openfilm.contract.LensRole
+import com.toruu7.openfilm.contract.ManualExposure
+import com.toruu7.openfilm.contract.ManualExposureRange
 import com.toruu7.openfilm.contract.PixelBufferFormat
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
@@ -74,6 +76,9 @@ class Camera2CaptureEngine(
     companion object {
         private const val TAG = "OpenFilmCam2"
         private const val CAPTURE_TIMEOUT_MS = 10_000L
+        private const val FLASH_PRECAPTURE_TIMEOUT_MS = 1_500L
+        // Longest shutter the locked burst may stretch to on its own (about 1/15 s, still hand-holdable)
+        private const val BURST_MAX_SHUTTER_NS = 66_000_000L
     }
 
     private val cameraManager = context.getSystemService(Context.CAMERA_SERVICE) as CameraManager
@@ -122,6 +127,12 @@ class Camera2CaptureEngine(
     @Volatile private var currentFlashEnabled: Boolean = false
     @Volatile private var lastPreviewIso: Int = 100
     @Volatile private var lastPreviewExposureNs: Long = 10_000_000L
+    @Volatile private var manualExposure: ManualExposure? = null
+    // Tap-to-meter regions, kept across preview rebuilds and used for captures until the lens changes.
+    @Volatile private var meteringRegions: Array<MeteringRectangle>? = null
+    @Volatile private var meteringCharacteristics: CameraCharacteristics? = null
+    // Observes preview results (frame number, AE state) while a flash precapture sequence runs.
+    @Volatile private var aeStateObserver: ((Long, Int?) -> Unit)? = null
 
     @Volatile private var activeLens: LensDescriptor? = null
     @Volatile private var preferredInitialLensRole: LensRole? = null
@@ -273,6 +284,9 @@ class Camera2CaptureEngine(
 
     override suspend fun switchLens(role: LensRole) {
         val target = _state.value.availableLenses.firstOrNull { it.role == role } ?: return
+        // Metering regions are in the old sensor's coordinates and the scene framing changes anyway
+        meteringRegions = null
+        meteringCharacteristics = null
         // Bump generation immediately BEFORE entering cameraOpsDispatcher so any superseded retry/step-down exits early!
         val gen = switchGeneration.incrementAndGet()
         withContext(cameraOpsDispatcher) {
@@ -305,6 +319,56 @@ class Camera2CaptureEngine(
         currentFlashEnabled = enabled
     }
 
+    override fun setManualExposure(exposure: ManualExposure?) {
+        manualExposure = exposure
+        _state.value = _state.value.copy(manualExposure = exposure.takeIf { _state.value.manualExposureRange != null })
+        cameraHandler.post { updateRepeatingPreview() }
+    }
+
+    override fun currentMeteredExposure(): ManualExposure? =
+        manualExposure ?: ManualExposure(lastPreviewIso, lastPreviewExposureNs)
+
+    private fun manualRangeOf(chars: CameraCharacteristics?): ManualExposureRange? {
+        chars ?: return null
+        val caps = chars.get(CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES) ?: return null
+        if (CameraMetadata.REQUEST_AVAILABLE_CAPABILITIES_MANUAL_SENSOR !in caps) return null
+        val iso = chars.get(CameraCharacteristics.SENSOR_INFO_SENSITIVITY_RANGE) ?: return null
+        val exp = chars.get(CameraCharacteristics.SENSOR_INFO_EXPOSURE_TIME_RANGE) ?: return null
+        return ManualExposureRange(iso.lower, iso.upper, exp.lower, exp.upper)
+    }
+
+    private fun publishManualExposureRange() {
+        val range = manualRangeOf(activeCharacteristics)
+        _state.value = _state.value.copy(
+            manualExposureRange = range,
+            manualExposure = manualExposure.takeIf { range != null }
+        )
+    }
+
+    /** Fixed sensor exposure for a request. Returns false (and changes nothing) without MANUAL_SENSOR. */
+    private fun applySensorExposure(builder: CaptureRequest.Builder, chars: CameraCharacteristics, exposure: SensorExposure): Boolean {
+        val range = manualRangeOf(chars) ?: return false
+        val iso = exposure.iso.coerceIn(range.isoMin, range.isoMax)
+        val exp = exposure.exposureNs.coerceIn(range.exposureMinNs, range.exposureMaxNs)
+        builder.set(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_OFF)
+        builder.set(CaptureRequest.SENSOR_SENSITIVITY, iso)
+        builder.set(CaptureRequest.SENSOR_EXPOSURE_TIME, exp)
+        // The HAL raises this to the stream's minimum frame duration where needed
+        builder.set(CaptureRequest.SENSOR_FRAME_DURATION, exp)
+        return true
+    }
+
+    private fun applyMeteringRegions(builder: CaptureRequest.Builder, chars: CameraCharacteristics) {
+        val regions = meteringRegions ?: return
+        if (meteringCharacteristics !== chars) return
+        if ((chars.get(CameraCharacteristics.CONTROL_MAX_REGIONS_AF) ?: 0) > 0) {
+            builder.set(CaptureRequest.CONTROL_AF_REGIONS, regions)
+        }
+        if ((chars.get(CameraCharacteristics.CONTROL_MAX_REGIONS_AE) ?: 0) > 0) {
+            builder.set(CaptureRequest.CONTROL_AE_REGIONS, regions)
+        }
+    }
+
     override fun triggerTapToFocus(normX: Float, normY: Float) {
         cameraHandler.post {
             val session = captureSession ?: return@post
@@ -325,28 +389,18 @@ class Camera2CaptureEngine(
                 (cx + half).coerceIn(1, activeArray.width()),
                 (cy + half).coerceIn(1, activeArray.height())
             )
-            val metering = arrayOf(MeteringRectangle(rect, MeteringRectangle.METERING_WEIGHT_MAX - 100))
+            meteringRegions = arrayOf(MeteringRectangle(rect, MeteringRectangle.METERING_WEIGHT_MAX - 100))
+            meteringCharacteristics = chars
 
             runCatching {
+                // buildPreviewRequest applies the stored regions to both the trigger and the repeating request
                 val builder = buildPreviewRequest(device, surface, chars)
                 if ((chars.get(CameraCharacteristics.CONTROL_MAX_REGIONS_AF) ?: 0) > 0) {
-                    builder.set(CaptureRequest.CONTROL_AF_REGIONS, metering)
                     builder.set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_AUTO)
                     builder.set(CaptureRequest.CONTROL_AF_TRIGGER, CameraMetadata.CONTROL_AF_TRIGGER_START)
                 }
-                if ((chars.get(CameraCharacteristics.CONTROL_MAX_REGIONS_AE) ?: 0) > 0) {
-                    builder.set(CaptureRequest.CONTROL_AE_REGIONS, metering)
-                }
                 session.capture(builder.build(), null, cameraHandler)
-
-                val repeat = buildPreviewRequest(device, surface, chars)
-                if ((chars.get(CameraCharacteristics.CONTROL_MAX_REGIONS_AF) ?: 0) > 0) {
-                    repeat.set(CaptureRequest.CONTROL_AF_REGIONS, metering)
-                }
-                if ((chars.get(CameraCharacteristics.CONTROL_MAX_REGIONS_AE) ?: 0) > 0) {
-                    repeat.set(CaptureRequest.CONTROL_AE_REGIONS, metering)
-                }
-                session.setRepeatingRequest(repeat.build(), previewCallback, cameraHandler)
+                session.setRepeatingRequest(buildPreviewRequest(device, surface, chars).build(), previewCallback, cameraHandler)
             }
         }
     }
@@ -451,6 +505,7 @@ class Camera2CaptureEngine(
         }
         logicalCharacteristics = logChars
         activeCharacteristics = physChars ?: logChars
+        publishManualExposureRange()
 
         // FAST PATH 2: Same logical CameraDevice (e.g. S24 cameraId="0" switching physical 2 <-> 5 <-> 6).
         // Keep CameraDevice OPEN, stop repeating cleanly, and replace CaptureSession in-place!
@@ -530,6 +585,7 @@ class Camera2CaptureEngine(
         if (targetLens.physicalCameraId != null && targetLens.role == LensRole.MAIN_WIDE && !isSuperseded(expectedGen)) {
             val logicalMain = targetLens.copy(physicalCameraId = null)
             activeCharacteristics = logChars
+            publishManualExposureRange()
             val mainFallback = configureWithTierStepDownLocked(device, logicalMain, surface, resolvedTier, reason, expectedGen)
             if (mainFallback != null) {
                 activeLens = logicalMain
@@ -565,6 +621,7 @@ class Camera2CaptureEngine(
                 openPhysicalCameraId = null
                 logicalCharacteristics = standaloneChars
                 activeCharacteristics = standaloneChars
+                publishManualExposureRange()
                 val fb = configureWithTierStepDownLocked(standaloneDevice, standaloneLens, surface, resolvedTier, reason, expectedGen)
                 if (fb != null) {
                     activeLens = standaloneLens
@@ -873,6 +930,8 @@ class Camera2CaptureEngine(
         }
 
         applyExposureCompensation(builder, chars, currentEvBias)
+        manualExposure?.let { applySensorExposure(builder, chars, SensorExposure(it.iso, it.exposureTimeNs)) }
+        applyMeteringRegions(builder, chars)
         if (activeLens?.physicalCameraId == null) {
             applyZoomRatio(builder, chars, activeLens?.zoomRatioForLogical ?: 1.0f)
         }
@@ -918,6 +977,7 @@ class Camera2CaptureEngine(
             val physRes = resolvePhysicalResult(result, activeLens?.physicalCameraId)
             getMeta(result, physRes, CaptureResult.SENSOR_SENSITIVITY)?.let { lastPreviewIso = it }
             getMeta(result, physRes, CaptureResult.SENSOR_EXPOSURE_TIME)?.let { lastPreviewExposureNs = it }
+            aeStateObserver?.invoke(result.frameNumber, result.get(CaptureResult.CONTROL_AE_STATE))
         }
     }
 
@@ -1164,26 +1224,44 @@ class Camera2CaptureEngine(
         chars: CameraCharacteristics
     ) {
         val surface = previewSurface ?: return
-        val deferred = CompletableDeferred<Unit>()
-        runCatching {
-            val builder = buildPreviewRequest(device, surface, chars)
-            builder.set(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_ON_ALWAYS_FLASH)
-            builder.set(CaptureRequest.CONTROL_AE_PRECAPTURE_TRIGGER, CameraMetadata.CONTROL_AE_PRECAPTURE_TRIGGER_START)
-            session.capture(
-                builder.build(),
-                object : CameraCaptureSession.CaptureCallback() {
-                    override fun onCaptureCompleted(s: CameraCaptureSession, req: CaptureRequest, res: TotalCaptureResult) {
-                        if (!deferred.isCompleted) deferred.complete(Unit)
-                    }
-
-                    override fun onCaptureFailed(s: CameraCaptureSession, req: CaptureRequest, f: CaptureFailure) {
-                        if (!deferred.isCompleted) deferred.complete(Unit)
-                    }
-                },
-                cameraHandler
-            )
+        // The trigger result only says the sequence started; the flash metering is done once the
+        // repeating preview reports an AE state other than PRECAPTURE for a later frame.
+        val triggerFrame = java.util.concurrent.atomic.AtomicLong(Long.MAX_VALUE)
+        val converged = CompletableDeferred<Unit>()
+        aeStateObserver = { frameNumber, aeState ->
+            if (frameNumber > triggerFrame.get() && aeState != null &&
+                aeState != CaptureResult.CONTROL_AE_STATE_PRECAPTURE &&
+                aeState != CaptureResult.CONTROL_AE_STATE_SEARCHING
+            ) {
+                converged.complete(Unit)
+            }
         }
-        withTimeoutOrNull(900L) { deferred.await() }
+        try {
+            val started = runCatching {
+                val builder = buildPreviewRequest(device, surface, chars)
+                // Flash shots always meter automatically, even in manual exposure mode
+                builder.set(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_ON_ALWAYS_FLASH)
+                builder.set(CaptureRequest.CONTROL_AE_PRECAPTURE_TRIGGER, CameraMetadata.CONTROL_AE_PRECAPTURE_TRIGGER_START)
+                session.capture(
+                    builder.build(),
+                    object : CameraCaptureSession.CaptureCallback() {
+                        override fun onCaptureCompleted(s: CameraCaptureSession, req: CaptureRequest, res: TotalCaptureResult) {
+                            triggerFrame.set(res.frameNumber)
+                        }
+
+                        override fun onCaptureFailed(s: CameraCaptureSession, req: CaptureRequest, f: CaptureFailure) {
+                            converged.complete(Unit)
+                        }
+                    },
+                    cameraHandler
+                )
+            }.isSuccess
+            if (started) {
+                withTimeoutOrNull(FLASH_PRECAPTURE_TIMEOUT_MS) { converged.await() }
+            }
+        } finally {
+            aeStateObserver = null
+        }
     }
 
     private suspend fun acquireRawBurstLocked(
@@ -1201,9 +1279,33 @@ class Camera2CaptureEngine(
         thermalStatus: Int,
         captureStartMs: Long
     ): Result<AcquiredPayload> {
-        val hdrUnderexposeEv = if (burstCount > 1) -0.65f else 0.0f
-        val userEvBias = (currentEvBias + request.evBias - request.ndStops).coerceIn(-3.0f, 3.0f)
+        val manual = manualExposure
+        val canLockSensor = !flashRequested && manualRangeOf(chars) != null
+        // Without manual sensor control the burst can only lock AE at the preview's exposure, so the
+        // deliberate HDR+ underexposure and the per-shot bias cannot be applied at capture time.
+        val aeLockOnly = !flashRequested && !canLockSensor
+        val hdrUnderexposeEv = if (burstCount > 1 && !aeLockOnly) -0.65f else 0.0f
+        val userEvBias = when {
+            manual != null && canLockSensor -> 0f
+            aeLockOnly -> currentEvBias.coerceIn(-3.0f, 3.0f)
+            else -> (currentEvBias + request.evBias - request.ndStops).coerceIn(-3.0f, 3.0f)
+        }
         val totalEv = (userEvBias + hdrUnderexposeEv).coerceIn(-3.0f, 3.0f)
+        // Every frame of the burst gets the same fixed exposure, so the merge never mixes brightnesses.
+        // The preview already includes the EV dial (currentEvBias), so only the per-shot extras are added.
+        val lockedExposure: SensorExposure? = if (canLockSensor) {
+            val range = manualRangeOf(chars)!!
+            val base = manual?.let { SensorExposure(it.iso, it.exposureTimeNs) }
+                ?: SensorExposure(lastPreviewIso, lastPreviewExposureNs)
+            val delta = if (manual != null) hdrUnderexposeEv else (request.evBias - request.ndStops + hdrUnderexposeEv)
+            shiftExposure(
+                base = base,
+                evDelta = delta.coerceIn(-4f, 4f),
+                isoRange = range.isoMin..range.isoMax,
+                exposureRange = range.exposureMinNs..range.exposureMaxNs,
+                maxShutterNs = BURST_MAX_SHUTTER_NS
+            )
+        } else null
 
         val requests = List(burstCount) {
             device.createCaptureRequest(CameraDevice.TEMPLATE_STILL_CAPTURE).apply {
@@ -1220,6 +1322,11 @@ class Camera2CaptureEngine(
                     set(CaptureRequest.FLASH_MODE, CaptureRequest.FLASH_MODE_OFF)
                 }
                 applyExposureCompensation(this, chars, totalEv)
+                when {
+                    lockedExposure != null -> applySensorExposure(this, chars, lockedExposure)
+                    aeLockOnly -> set(CaptureRequest.CONTROL_AE_LOCK, true)
+                }
+                applyMeteringRegions(this, chars)
                 if (lens.zoomRatioForLogical != 1.0f) {
                     applyZoomRatio(this, chars, lens.zoomRatioForLogical)
                 }
@@ -1374,6 +1481,7 @@ class Camera2CaptureEngine(
         captureStartMs: Long
     ): Result<AcquiredPayload> {
         val totalEv = (currentEvBias + request.evBias - request.ndStops).coerceIn(-3.0f, 3.0f)
+        val manual = manualExposure.takeIf { !flashRequested }
         val reqEdgeOff = effectiveTier != CaptureTier.SAFE_OEM_YUV && lens.supportsEdgeModeOff
         val reqNrOff = effectiveTier != CaptureTier.SAFE_OEM_YUV && lens.supportsNoiseReductionOff
 
@@ -1392,6 +1500,8 @@ class Camera2CaptureEngine(
                 set(CaptureRequest.FLASH_MODE, CaptureRequest.FLASH_MODE_OFF)
             }
             applyExposureCompensation(this, chars, totalEv)
+            manual?.let { applySensorExposure(this, chars, SensorExposure(it.iso, it.exposureTimeNs)) }
+            applyMeteringRegions(this, chars)
             if (lens.zoomRatioForLogical != 1.0f) {
                 applyZoomRatio(this, chars, lens.zoomRatioForLogical)
             }

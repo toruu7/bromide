@@ -52,7 +52,15 @@ data class RenderJob(
     val cameraProfileId: String,
     val accessories: AccessoryState,
     val primary: CapturedNegative,
-    val secondary: CapturedNegative? = null
+    val secondary: CapturedNegative? = null,
+    /** Imported .cube LUT used instead of the camera's own look, if it still exists at render time. */
+    val customLutPath: String? = null,
+    /** Long edge of the saved photo in pixels; [GlesFilmRenderer.FULL_RESOLUTION] keeps the sensor size. */
+    val maxOutputLongEdge: Int = GlesFilmRenderer.MAX_OUTPUT_LONG_EDGE,
+    /** Save an Ultra HDR JPEG (SDR image plus gain map) on Android 14 and newer. */
+    val ultraHdr: Boolean = false,
+    val latitude: Double? = null,
+    val longitude: Double? = null
 )
 
 data class FilmRollItem(
@@ -72,7 +80,8 @@ data class FilmRollItem(
  */
 class RenderJobQueue(
     private val context: Context,
-    private val traceStore: CaptureTraceStore
+    private val traceStore: CaptureTraceStore,
+    private val appVersionName: String = "dev"
 ) {
     companion object {
         private const val TAG = "OpenFilmQueue"
@@ -80,6 +89,7 @@ class RenderJobQueue(
         // A job that has started rendering this many times without finishing is assumed to crash the
         // process (e.g. a GPU driver fault) and is dropped instead of being retried on every launch.
         private const val MAX_RENDER_ATTEMPTS = 2
+        private const val ORPHAN_MIN_AGE_MS = 5 * 60_000L
     }
 
     private val json = Json { ignoreUnknownKeys = true }
@@ -233,6 +243,47 @@ class RenderJobQueue(
             _pendingCount.update { it + 1 }
             jobChannel.trySend(job)
         }
+        // Recovered jobs need the foreground service too, or the process may be killed mid-render.
+        // Starting it can be refused while the app is still in the background; ensureServiceForPendingJobs()
+        // retries once an activity is visible.
+        ensureServiceForPendingJobs()
+    }
+
+    /** Starts the development service if jobs are waiting. Safe to call repeatedly (e.g. from onStart). */
+    fun ensureServiceForPendingJobs() {
+        val pending = _pendingCount.value
+        if (pending > 0) FilmDevelopmentService.startForActiveQueue(context, pending)
+    }
+
+    /**
+     * Deletes staged negatives, proxies and DNGs that nothing refers to any more (left behind by a
+     * crash, a force-stop or finished jobs from earlier sessions). Keeps everything referenced by a
+     * queued job, by the film roll of this session and by [extraKeepPaths] (the two-shot draft), and
+     * anything modified in the last few minutes so an in-flight capture is never touched.
+     */
+    fun cleanOrphanedStagingFiles(stagingDir: File, extraKeepPaths: Set<String>) {
+        ioScope.launch {
+            runCatching {
+                val keep = HashSet<String>(extraKeepPaths)
+                queueDir.listFiles { f -> f.extension == "json" }.orEmpty().forEach { file ->
+                    val job = runCatching { json.decodeFromString<RenderJob>(file.readText()) }.getOrNull()
+                        ?: return@forEach
+                    for (neg in listOfNotNull(job.primary, job.secondary)) {
+                        keep += neg.bufferFilePath
+                        neg.optionalDngPath?.let { keep += it }
+                        neg.proxyThumbnailPath?.let { keep += it }
+                    }
+                }
+                _filmRoll.value.forEach { item -> item.proxyPath?.let { keep += it } }
+                val cutoff = System.currentTimeMillis() - ORPHAN_MIN_AGE_MS
+                val keepCanonical = keep.mapTo(HashSet()) { File(it).absolutePath }
+                var removed = 0
+                stagingDir.listFiles().orEmpty().forEach { f ->
+                    if (f.isFile && f.absolutePath !in keepCanonical && f.lastModified() < cutoff && f.delete()) removed++
+                }
+                if (removed > 0) Log.i(TAG, "Removed $removed orphaned staging files")
+            }.onFailure { Log.w(TAG, "Staging cleanup failed", it) }
+        }
     }
 
     private fun processJobSerially(renderer: GlesFilmRenderer, job: RenderJob) {
@@ -246,27 +297,44 @@ class RenderJobQueue(
         // next launch sees the counter and gives up on this job instead of crash-looping.
         writeAttemptCount(job.jobId, readAttemptCount(job.jobId) + 1)
 
+        var gainMap: Bitmap? = null
+        // The diptych is stitched on the CPU from two renders, so it stays SDR
+        val wantGainMap = job.ultraHdr && Build.VERSION.SDK_INT >= 34 && job.kind != RenderJobKind.HALF_FRAME_DIPTYCH
+
         try {
             val finalBitmap: Bitmap = when (job.kind) {
-                RenderJobKind.SINGLE_STILL -> {
-                    val out = renderer.renderStill(job.primary, profile, look, job.accessories)
-                    filmMs = out.renderDurationMs
-                    out.bitmap
-                }
-                RenderJobKind.DOUBLE_EXPOSURE -> {
+                RenderJobKind.SINGLE_STILL, RenderJobKind.DOUBLE_EXPOSURE -> {
                     val out = renderer.renderStill(
                         primary = job.primary,
                         profile = profile,
                         look = look,
                         accessories = job.accessories,
-                        secondExposure = job.secondary
+                        secondExposure = job.secondary.takeIf { job.kind == RenderJobKind.DOUBLE_EXPOSURE },
+                        customLutPath = job.customLutPath,
+                        maxOutputLongEdge = job.maxOutputLongEdge,
+                        wantGainMap = wantGainMap
                     )
                     filmMs = out.renderDurationMs
+                    gainMap = out.gainMap
                     out.bitmap
                 }
                 RenderJobKind.HALF_FRAME_DIPTYCH -> {
-                    val left = renderer.renderStill(job.secondary ?: job.primary, profile, look, job.accessories)
-                    val right = renderer.renderStill(job.primary, profile, look, job.accessories)
+                    val left = renderer.renderStill(
+                        primary = job.secondary ?: job.primary,
+                        profile = profile,
+                        look = look,
+                        accessories = job.accessories,
+                        customLutPath = job.customLutPath,
+                        maxOutputLongEdge = job.maxOutputLongEdge
+                    )
+                    val right = renderer.renderStill(
+                        primary = job.primary,
+                        profile = profile,
+                        look = look,
+                        accessories = job.accessories,
+                        customLutPath = job.customLutPath,
+                        maxOutputLongEdge = job.maxOutputLongEdge
+                    )
                     filmMs = left.renderDurationMs + right.renderDurationMs
                     val stitched = DiptychStitcher.stitchSideBySide(left.bitmap, right.bitmap)
                     left.bitmap.recycle()
@@ -282,8 +350,16 @@ class RenderJobQueue(
             }
 
             val tEnc0 = SystemClock.elapsedRealtime()
+            gainMap?.let { gm ->
+                if (Build.VERSION.SDK_INT >= 34) {
+                    runCatching { UltraHdr.attachGainMap(finalBitmap, gm) }
+                        .onFailure { Log.w(TAG, "Could not attach gain map; saving SDR JPEG", it) }
+                }
+            }
             savedUri = saveBitmapToMediaStore(finalBitmap, job, profile.displayName)
             finalBitmap.recycle()
+            gainMap?.recycle()
+            gainMap = null
 
             job.primary.optionalDngPath?.let { dngPath ->
                 val dngFile = File(dngPath)
@@ -296,6 +372,7 @@ class RenderJobQueue(
         } catch (t: Throwable) {
             Log.e(TAG, "Render job ${job.jobId} failed", t)
             errorMsg = t.message ?: t::class.java.simpleName
+            gainMap?.recycle()
         } finally {
             val finalTrace = job.primary.trace.copy(
                 filmRenderDurationMs = filmMs,
@@ -397,7 +474,7 @@ class RenderJobQueue(
                 exif.setAttribute(ExifInterface.TAG_DATETIME, exifDate)
                 exif.setAttribute(ExifInterface.TAG_MAKE, Build.MANUFACTURER)
                 exif.setAttribute(ExifInterface.TAG_MODEL, Build.MODEL)
-                exif.setAttribute(ExifInterface.TAG_SOFTWARE, "OpenFilm 0.1.0 ($cameraName)")
+                exif.setAttribute(ExifInterface.TAG_SOFTWARE, "Bromide $appVersionName ($cameraName)")
                 exif.setAttribute(ExifInterface.TAG_ORIENTATION, ExifInterface.ORIENTATION_NORMAL.toString())
                 exif.setAttribute(ExifInterface.TAG_PHOTOGRAPHIC_SENSITIVITY, job.primary.iso.toString())
                 exif.setAttribute(
@@ -412,6 +489,9 @@ class RenderJobQueue(
                         ExifInterface.TAG_FOCAL_LENGTH,
                         "${(job.primary.focalLengthMm * 1000f).toInt()}/1000"
                     )
+                }
+                if (job.latitude != null && job.longitude != null) {
+                    exif.setLatLong(job.latitude, job.longitude)
                 }
                 // 0x1 = flash fired, 0x10 = compulsory flash suppression (flash did not fire)
                 exif.setAttribute(ExifInterface.TAG_FLASH, if (job.primary.flashFired) "1" else "16")

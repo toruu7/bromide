@@ -1,10 +1,66 @@
 name: CI
+
 on:
   push:
     branches: ["**"]
   pull_request:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
-  placeholder:
+  native-and-shaders:
+    name: Native merge tests + shader validation
     runs-on: ubuntu-latest
     steps:
-      - run: echo ok
+      - uses: actions/checkout@v4
+      - name: Build and run HDR+ core tests
+        run: |
+          g++ -std=c++20 -O2 -Wall -Wextra -pthread -Icore-camera/src/main/cpp \
+            core-camera/src/test/cpp/hdrplus_core_test.cpp core-camera/src/main/cpp/hdrplus_core.cpp \
+            -o hdrplus_test 2>&1 | tee native-build.log
+          ./hdrplus_test
+      - name: Run HDR+ core tests under AddressSanitizer
+        run: |
+          g++ -std=c++20 -O1 -g -fsanitize=address,undefined -fno-sanitize-recover=all -pthread \
+            -Icore-camera/src/main/cpp core-camera/src/test/cpp/hdrplus_core_test.cpp \
+            core-camera/src/main/cpp/hdrplus_core.cpp -o hdrplus_test_asan
+          ./hdrplus_test_asan
+      - name: Annotate native compile errors
+        if: failure()
+        run: python3 tools/ci_annotate.py native-build.log "$GITHUB_WORKSPACE" || true
+      - name: Validate GLSL shaders
+        run: |
+          sudo apt-get update -qq && sudo apt-get install -y -qq glslang-tools
+          python3 tools/validate_shaders.py $(grep -rl '"""#version' --include=*.kt core-film-engine/src/main)
+
+  android:
+    name: Build APK + unit tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+      - uses: gradle/actions/setup-gradle@v4
+      - name: Install NDK and CMake
+        run: |
+          SDKM="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
+          yes | "$SDKM" --licenses > /dev/null || true
+          "$SDKM" --install "ndk;27.2.12479018" "cmake;3.22.1" "platforms;android-36" > /dev/null
+      - name: Assemble debug APK and run unit tests
+        run: |
+          set -o pipefail
+          chmod +x gradlew
+          ./gradlew --no-daemon --stacktrace assembleDebug testDebugUnitTest 2>&1 | tee build.log
+      - name: Annotate compile errors
+        if: failure()
+        run: python3 tools/ci_annotate.py build.log "$GITHUB_WORKSPACE" || true
+      - name: Upload debug APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: bromide-debug-apk
+          path: app/build/outputs/apk/debug/*.apk
+          if-no-files-found: error

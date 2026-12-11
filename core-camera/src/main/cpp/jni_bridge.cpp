@@ -1,6 +1,9 @@
 #include <jni.h>
 #include <android/log.h>
+#include <cerrno>
 #include <cstdio>
+#include <fcntl.h>
+#include <unistd.h>
 #include <cstring>
 #include <string>
 #include <vector>
@@ -12,18 +15,52 @@
 
 namespace {
 
-bool writeBinaryRgba16f(const char* path, int width, int height, const std::vector<uint16_t>& data) {
-    FILE* f = std::fopen(path, "wb");
-    if (!f) return false;
-    // Header: magic "OF16", width, height, format(1=RGBA16F)
-    const uint32_t header[4] = {0x3631464Fu, static_cast<uint32_t>(width), static_cast<uint32_t>(height), 1u};
-    bool ok = (std::fwrite(header, sizeof(uint32_t), 4, f) == 4);
-    if (ok) {
-        ok = (std::fwrite(data.data(), sizeof(uint16_t), data.size(), f) == data.size());
+// Writes rows of the "OF16" negative straight to disk as the core produces them, so the full
+// RGBA16F image never has to sit in memory. Header: magic "OF16", width, height, format(1=RGBA16F).
+class Of16StreamWriter {
+public:
+    Of16StreamWriter(const char* path, int width, int height) : width_(width) {
+        fd_ = ::open(path, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
+        if (fd_ < 0) return;
+        const uint32_t header[4] = {0x3631464Fu, static_cast<uint32_t>(width), static_cast<uint32_t>(height), 1u};
+        ok_ = writeAll(header, sizeof(header), 0);
     }
-    std::fclose(f);
-    return ok;
-}
+    ~Of16StreamWriter() {
+        if (fd_ >= 0) ::close(fd_);
+    }
+    bool ok() const { return fd_ >= 0 && ok_; }
+    bool writeRows(int y0, int rows, const uint16_t* rgba) const {
+        const size_t rowBytes = static_cast<size_t>(width_) * 4 * sizeof(uint16_t);
+        const off_t offset = static_cast<off_t>(kHeaderBytes + static_cast<size_t>(y0) * rowBytes);
+        return writeAll(rgba, rowBytes * static_cast<size_t>(rows), offset);
+    }
+    bool finish() {
+        if (fd_ < 0) return false;
+        const bool closed = ::close(fd_) == 0;
+        fd_ = -1;
+        return ok_ && closed;
+    }
+
+private:
+    static constexpr size_t kHeaderBytes = 16;
+    bool writeAll(const void* data, size_t bytes, off_t offset) const {
+        const auto* p = static_cast<const uint8_t*>(data);
+        while (bytes > 0) {
+            const ssize_t n = ::pwrite(fd_, p, bytes, offset);
+            if (n < 0) {
+                if (errno == EINTR) continue;
+                return false;
+            }
+            p += n;
+            bytes -= static_cast<size_t>(n);
+            offset += n;
+        }
+        return true;
+    }
+    int fd_ = -1;
+    int width_ = 0;
+    bool ok_ = false;
+};
 
 } // namespace
 
@@ -129,33 +166,43 @@ Java_com_toruu7_openfilm_camera_NativeHdrPlusBridge_nativeMergeRawBurstToFile(
         params.lscHeight = lscHeight;
     }
 
-    auto result = openfilm::processRawBurstToLinearRgba16f(inputs, params);
+    const char* outPath = env->GetStringUTFChars(outputPathStr, nullptr);
+    if (!outPath) {
+        if (lscPtr) env->ReleaseFloatArrayElements(lscMapArr, lscPtr, JNI_ABORT);
+        env->SetFloatArrayRegion(outArr, 0, 8, stats);
+        return outArr;
+    }
+    Of16StreamWriter writer(outPath, width & ~1, height & ~1);
+    env->ReleaseStringUTFChars(outputPathStr, outPath);
+
+    openfilm::HdrPlusResult result;
+    if (writer.ok()) {
+        result = openfilm::processRawBurst(inputs, params, [&writer](int y0, int rows, const uint16_t* rgba) {
+            return writer.writeRows(y0, rows, rgba);
+        });
+    } else {
+        result.errorMessage = "Could not open output file";
+    }
+    const bool written = writer.finish() && result.ok;
 
     if (lscPtr) {
         env->ReleaseFloatArrayElements(lscMapArr, lscPtr, JNI_ABORT);
     }
 
-    if (result.ok) {
-        const char* outPath = env->GetStringUTFChars(outputPathStr, nullptr);
-        const bool written = writeBinaryRgba16f(outPath, result.width, result.height, result.rgba16f);
-        env->ReleaseStringUTFChars(outputPathStr, outPath);
-        if (written) {
-            stats[0] = 1.0f;
-            stats[1] = static_cast<float>(result.anchorFrameIndex);
-            stats[2] = static_cast<float>(result.mergedFrames);
-            stats[3] = result.alignmentRejectionRatio;
-            stats[4] = static_cast<float>(result.nanPixelCount);
-            stats[5] = result.meanLuminance;
-            stats[6] = result.peakLuminance;
-            stats[7] = result.clippedWhiteRatio;
-            LOGI("HDR+ merged %d frames (%dx%d) anchor=%d reject=%.2f mean=%.3f peak=%.2f",
-                 result.mergedFrames, result.width, result.height, result.anchorFrameIndex,
-                 result.alignmentRejectionRatio, result.meanLuminance, result.peakLuminance);
-        } else {
-            LOGE("Failed to write RGBA16F negative to disk");
-        }
+    if (written) {
+        stats[0] = 1.0f;
+        stats[1] = static_cast<float>(result.anchorFrameIndex);
+        stats[2] = static_cast<float>(result.mergedFrames);
+        stats[3] = result.alignmentRejectionRatio;
+        stats[4] = static_cast<float>(result.nanPixelCount);
+        stats[5] = result.meanLuminance;
+        stats[6] = result.peakLuminance;
+        stats[7] = result.clippedWhiteRatio;
+        LOGI("HDR+ merged %d frames (%dx%d) anchor=%d reject=%.2f mean=%.3f peak=%.2f",
+             result.mergedFrames, result.width, result.height, result.anchorFrameIndex,
+             result.alignmentRejectionRatio, result.meanLuminance, result.peakLuminance);
     } else {
-        LOGE("HDR+ processing failed: %s", result.errorMessage.c_str());
+        LOGE("HDR+ processing failed: %s", result.errorMessage.empty() ? "write error" : result.errorMessage.c_str());
     }
 
     env->SetFloatArrayRegion(outArr, 0, 8, stats);

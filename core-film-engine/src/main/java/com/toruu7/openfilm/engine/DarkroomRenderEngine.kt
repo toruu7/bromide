@@ -24,26 +24,40 @@ class DarkroomRenderEngine(
     private val glesDispatcher = glesExecutor.asCoroutineDispatcher()
     private val latestPreviewGen = AtomicLong(0L)
 
+    /**
+     * Renders a live preview. [reuseBitmap] (a bitmap the caller is no longer displaying) is filled
+     * in place when its size matches, so slider scrubbing does not allocate a new bitmap per frame.
+     */
     suspend fun renderPreview(
         source: Bitmap,
         adjustments: DarkroomAdjustments,
-        badgeLabel: String = "BROMIDE"
+        badgeLabel: String = "BROMIDE",
+        captureTimestampMs: Long? = null,
+        reuseBitmap: Bitmap? = null
     ): FilmRenderOutput? {
         val myGen = latestPreviewGen.incrementAndGet()
         return withContext(glesDispatcher) {
             if (myGen != latestPreviewGen.get() || source.isRecycled) {
                 return@withContext null
             }
-            renderer.renderDarkroom(source, adjustments, badgeLabel)
+            renderer.renderDarkroom(source, adjustments, badgeLabel, captureTimestampMs, reuseBitmap)
         }
     }
 
     suspend fun render(
         source: Bitmap,
         adjustments: DarkroomAdjustments,
-        badgeLabel: String = "BROMIDE"
+        badgeLabel: String = "BROMIDE",
+        captureTimestampMs: Long? = null,
+        maxOutputLongEdge: Int = GlesFilmRenderer.MAX_OUTPUT_LONG_EDGE
     ): FilmRenderOutput = withContext(glesDispatcher) {
-        renderer.renderDarkroom(source, adjustments, badgeLabel)
+        renderer.renderDarkroom(
+            sourceBitmap = source,
+            adjustments = adjustments,
+            badgeLabel = badgeLabel,
+            captureTimestampMs = captureTimestampMs,
+            maxOutputLongEdge = maxOutputLongEdge
+        )
     }
 
     override fun close() {

@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstdint>
+#include <functional>
 #include <string>
 #include <vector>
 
@@ -16,10 +17,10 @@ struct RawFrameInput {
 struct HdrPlusParams {
     int width = 0;
     int height = 0;
-    // 0 = RGGB, 1 = GRBG, 2 = GBRG, 3 = BGGR
+    // 0 = RGGB, 1 = GRBG, 2 = GBRG, 3 = BGGR; 4+ (RGB / MONO / NIR) is treated as monochrome
     int cfaPattern = 0;
     float whiteLevel = 1023.0f;
-    // Ordered R, Gr, Gb, B
+    // Ordered R, Gr, Gb, B for Bayer sensors; positional (row-major 2x2) for monochrome sensors
     float blackLevel[4] = {64.0f, 64.0f, 64.0f, 64.0f};
     // White-balance multipliers ordered R, G, B
     float wbGains[3] = {1.8f, 1.0f, 1.5f};
@@ -59,7 +60,8 @@ struct HdrPlusResult {
     float meanLuminance = 0.0f;
     float peakLuminance = 0.0f;
     float clippedWhiteRatio = 0.0f;
-    // Packed RGBA16F (4 uint16_t IEEE-754 half-floats per pixel)
+    // Packed RGBA16F (4 uint16_t IEEE-754 half-floats per pixel). Only filled by
+    // processRawBurstToLinearRgba16f; the streaming variant hands rows to its sink instead.
     std::vector<uint16_t> rgba16f;
     bool ok = false;
     std::string errorMessage;
@@ -68,6 +70,20 @@ struct HdrPlusResult {
 uint16_t floatToHalf(float value);
 float halfToFloat(uint16_t h);
 
+// Receives finished rows [y0, y0 + rows) of packed RGBA16F (width * 4 halves per row).
+// Called from worker threads with disjoint row ranges, so it must be safe to call concurrently.
+// Returning false aborts processing.
+using Rgba16fRowSink = std::function<bool(int y0, int rows, const uint16_t* rgba)>;
+
+// Streaming variant: never holds a full-resolution RGB image in memory. Peak working set is the
+// merged Bayer plane (one float per photosite) plus small per-thread strip buffers.
+HdrPlusResult processRawBurst(
+    const std::vector<RawFrameInput>& frames,
+    const HdrPlusParams& params,
+    const Rgba16fRowSink& sink
+);
+
+// Convenience wrapper that collects the whole image into HdrPlusResult::rgba16f.
 HdrPlusResult processRawBurstToLinearRgba16f(
     const std::vector<RawFrameInput>& frames,
     const HdrPlusParams& params

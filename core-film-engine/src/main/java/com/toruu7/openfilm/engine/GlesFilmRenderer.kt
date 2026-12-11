@@ -44,7 +44,12 @@ data class FilmRenderOutput(
     val bitmap: Bitmap,
     val renderDurationMs: Long,
     val outputWidth: Int,
-    val outputHeight: Int
+    val outputHeight: Int,
+    /**
+     * Optional Ultra HDR gain map (same aspect as [bitmap], lower resolution). Each channel holds
+     * log2(gain) / log2([GlesFilmRenderer.GAIN_MAP_MAX_RATIO]); borders carry gain 1 (value 0).
+     */
+    val gainMap: Bitmap? = null
 )
 
 /**
@@ -59,7 +64,12 @@ class GlesFilmRenderer(
         private const val TAG = "OpenFilmGles"
         private const val MAGIC_OF16 = 0x3631464F
         private const val MAGIC_OF08 = 0x3830464F
-        private const val MAX_OUTPUT_LONG_EDGE = 3600
+        const val MAX_OUTPUT_LONG_EDGE = 3600
+        /** Pass as maxOutputLongEdge to render at the full sensor resolution (up to the GPU limit). */
+        const val FULL_RESOLUTION = 0
+        /** Highest highlight boost the gain map can encode, as a linear ratio over SDR. */
+        const val GAIN_MAP_MAX_RATIO = 4f
+        private const val GAIN_MAP_DOWNSCALE = 4
         private val UNIT_DOMAIN_MIN = floatArrayOf(0f, 0f, 0f)
         private val UNIT_DOMAIN_MAX = floatArrayOf(1f, 1f, 1f)
     }
@@ -122,30 +132,47 @@ class GlesFilmRenderer(
         profile: CameraProfile,
         look: LookManifest,
         accessories: AccessoryState,
-        secondExposure: CapturedNegative? = null
+        secondExposure: CapturedNegative? = null,
+        customLutPath: String? = null,
+        maxOutputLongEdge: Int = MAX_OUTPUT_LONG_EDGE,
+        wantGainMap: Boolean = false
     ): FilmRenderOutput {
         val t0 = SystemClock.elapsedRealtime()
         val caps = ensureInitialized()
         val normAcc = accessories.normalizedFor(profile)
+        val maxEdge = if (maxOutputLongEdge <= 0) caps.maxTextureSize else min(caps.maxTextureSize, maxOutputLongEdge)
+
+        // Load the LUT before any GPU texture so a bad LUT cannot leak the negatives' textures.
+        // An imported .cube that fails to parse falls back to the camera's own look.
+        val customLut = customLutPath?.let { File(it) }?.takeIf { it.exists() }?.let { loadCustomLut(it) }
+        val lut = customLut ?: loadLut(look)
+        val lutTex = acquireCachedLut3DTexture(lut)
 
         val src1 = loadStagingTexture(primary)
-        val src2 = secondExposure?.let { loadStagingTexture(it) }
-        val lut = loadLut(look)
-        val lutTex = acquireCachedLut3DTexture(lut)
+        val src2 = try {
+            secondExposure?.let { loadStagingTexture(it) }
+        } catch (t: Throwable) {
+            deleteTexture(src1.texId)
+            throw t
+        }
 
         val (outW, outH, aspectCrop) = computeOutputDimensionsAndCrop(
             srcW = src1.width,
             srcH = src1.height,
             orientation = primary.orientation,
             aspectRatio = profile.aspectRatio,
-            maxTex = min(caps.maxTextureSize, MAX_OUTPUT_LONG_EDGE),
+            maxTex = maxEdge,
             digitalCropFactor = normAcc.digitalCropFactor
         )
+        // Downscaling a 50 MP negative to 3600 px with plain bilinear sampling aliases fine detail
+        enableMipmapsIfMinifying(src1, maxOf(outW, outH))
+        src2?.let { enableMipmapsIfMinifying(it, maxOf(outW, outH)) }
 
         val useFp16 = caps.supportsRgba16fFbo
         val texA = acquireRenderTarget(outW, outH, useFp16)
         val texB = acquireRenderTarget(outW, outH, useFp16)
         val finalTarget = acquireRenderTarget(outW, outH, fp16 = false)
+        val gainTarget = if (wantGainMap) acquireRenderTarget(outW, outH, fp16 = false) else null
 
         // Resolve combined Mist / Optical Glow (in-camera filter overrides look default)
         val effectiveMistMode = if (normAcc.mistMode != MistMode.NONE) normAcc.mistMode else look.defaultMistMode
@@ -206,7 +233,7 @@ class GlesFilmRenderer(
                     srcH = src2.height,
                     orientation = secondExposure.orientation,
                     aspectRatio = profile.aspectRatio,
-                    maxTex = min(caps.maxTextureSize, MAX_OUTPUT_LONG_EDGE),
+                    maxTex = maxEdge,
                     digitalCropFactor = normAcc.digitalCropFactor
                 )
                 setUniform1i(progIdt, "uSecondRotationQuad", ((secondExposure.orientation.uprightRotationDegrees / 90) % 4 + 4) % 4)
@@ -309,12 +336,14 @@ class GlesFilmRenderer(
                 lutTexId = lutTex,
                 lutSize = lut.size,
                 hasLut = true,
-                lutInputSrgb = false,
+                // Imported .cube files expect display sRGB input, built-in looks the OpenFilm shaper
+                lutInputSrgb = customLut != null,
                 lutDomainMin = lut.domainMin,
                 lutDomainMax = lut.domainMax,
                 filterIntensity = 1.0f,
                 outW = outW,
                 outH = outH,
+                gainTarget = gainTarget,
                 glowMode = effectiveMistMode.ordinal,
                 glowStrength = effectiveGlowStrength,
                 glowVeilLift = effectiveMistMode.veilLift,
@@ -350,13 +379,19 @@ class GlesFilmRenderer(
             val activeBorder = if (normAcc.borderEnabled) look.borderStyle else BorderStyle.NONE
             val bordered = applyProceduralBorder(rawBmp, activeBorder, profile.shortBadge)
             if (bordered !== rawBmp) rawBmp.recycle()
+            val gainMap = gainTarget?.let { target ->
+                runCatching { buildGainMapBitmap(target, activeBorder, bordered.width, bordered.height) }
+                    .onFailure { Log.w(TAG, "Gain map readback failed; saving SDR only", it) }
+                    .getOrNull()
+            }
 
             val duration = SystemClock.elapsedRealtime() - t0
             return FilmRenderOutput(
                 bitmap = bordered,
                 renderDurationMs = duration,
                 outputWidth = bordered.width,
-                outputHeight = bordered.height
+                outputHeight = bordered.height,
+                gainMap = gainMap
             )
         } finally {
             GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, 0)
@@ -366,10 +401,51 @@ class GlesFilmRenderer(
             releaseRenderTarget(texA)
             releaseRenderTarget(texB)
             releaseRenderTarget(finalTarget)
+            gainTarget?.let { releaseRenderTarget(it) }
             halationResultTarget?.let { releaseRenderTarget(it) }
             glowResultTarget?.let { releaseRenderTarget(it) }
             starTarget?.let { releaseRenderTarget(it) }
         }
+    }
+
+    /**
+     * Reads the gain map written by the finish pass, places it where the photo sits inside the
+     * border (the border itself gets gain 1) and downsamples it; gain maps are smooth by nature.
+     */
+    private fun buildGainMapBitmap(target: RenderTarget, border: BorderStyle, outW: Int, outH: Int): Bitmap {
+        val raw = readFramebufferToBitmap(target)
+        val placed = if (raw.width == outW && raw.height == outH) {
+            raw
+        } else {
+            val (left, top) = borderImageOffset(border, raw.width, raw.height)
+            Bitmap.createBitmap(outW, outH, Bitmap.Config.ARGB_8888).also { padded ->
+                val canvas = Canvas(padded)
+                canvas.drawColor(Color.BLACK)
+                canvas.drawBitmap(raw, left.toFloat(), top.toFloat(), null)
+                raw.recycle()
+            }
+        }
+        val scaled = Bitmap.createScaledBitmap(
+            placed,
+            maxOf(1, outW / GAIN_MAP_DOWNSCALE),
+            maxOf(1, outH / GAIN_MAP_DOWNSCALE),
+            true
+        )
+        if (scaled !== placed) placed.recycle()
+        return scaled
+    }
+
+    private fun enableMipmapsIfMinifying(tex: LoadedTexture, outLongEdge: Int) {
+        if (maxOf(tex.width, tex.height) < outLongEdge * 3 / 2) return
+        GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, tex.texId)
+        while (GLES30.glGetError() != GLES30.GL_NO_ERROR) { /* drain stale errors */ }
+        GLES30.glGenerateMipmap(GLES30.GL_TEXTURE_2D)
+        if (GLES30.glGetError() == GLES30.GL_NO_ERROR) {
+            GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_MIN_FILTER, GLES30.GL_LINEAR_MIPMAP_LINEAR)
+        } else {
+            Log.w(TAG, "Mipmap generation unsupported for ${tex.width}x${tex.height} negative; using bilinear")
+        }
+        GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, 0)
     }
 
     /**
@@ -379,11 +455,14 @@ class GlesFilmRenderer(
     fun renderDarkroom(
         sourceBitmap: Bitmap,
         adjustments: DarkroomAdjustments,
-        badgeLabel: String = "OPENFILM"
+        badgeLabel: String = "OPENFILM",
+        captureTimestampMs: Long? = null,
+        reuseBitmap: Bitmap? = null,
+        maxOutputLongEdge: Int = MAX_OUTPUT_LONG_EDGE
     ): FilmRenderOutput {
         val t0 = SystemClock.elapsedRealtime()
         val caps = ensureInitialized()
-        val maxEdge = min(caps.maxTextureSize, MAX_OUTPUT_LONG_EDGE)
+        val maxEdge = if (maxOutputLongEdge <= 0) caps.maxTextureSize else min(caps.maxTextureSize, maxOutputLongEdge)
         val scale = if (maxOf(sourceBitmap.width, sourceBitmap.height) > maxEdge) {
             maxEdge.toFloat() / maxOf(sourceBitmap.width, sourceBitmap.height).toFloat()
         } else 1f
@@ -581,13 +660,14 @@ class GlesFilmRenderer(
                 dustIntensity = effectiveDust,
                 jitterEnabled = false,
                 timestampEnabled = adjustments.timestampEnabled,
-                timestampMs = System.currentTimeMillis(),
+                // Date stamp shows when the photo was taken, not when it was edited
+                timestampMs = captureTimestampMs ?: System.currentTimeMillis(),
                 timestampColorInt = 0xFFFF6A1A.toInt()
             )
 
-            val rawBmp = readFramebufferToBitmap(finalTarget)
+            val rawBmp = readFramebufferToBitmap(finalTarget, reuseBitmap)
             val bordered = applyProceduralBorder(rawBmp, adjustments.borderStyle, badgeLabel)
-            if (bordered !== rawBmp) rawBmp.recycle()
+            if (bordered !== rawBmp && rawBmp !== reuseBitmap) rawBmp.recycle()
 
             return FilmRenderOutput(
                 bitmap = bordered,
@@ -724,6 +804,7 @@ class GlesFilmRenderer(
         filterIntensity: Float,
         outW: Int,
         outH: Int,
+        gainTarget: RenderTarget? = null,
         glowMode: Int,
         glowStrength: Float,
         glowVeilLift: Float,
@@ -754,6 +835,12 @@ class GlesFilmRenderer(
         timestampColorInt: Int
     ) {
         bindTarget(finalTarget)
+        if (gainTarget != null) {
+            GLES30.glFramebufferTexture2D(
+                GLES30.GL_FRAMEBUFFER, GLES30.GL_COLOR_ATTACHMENT1, GLES30.GL_TEXTURE_2D, gainTarget.texId, 0
+            )
+            GLES30.glDrawBuffers(2, intArrayOf(GLES30.GL_COLOR_ATTACHMENT0, GLES30.GL_COLOR_ATTACHMENT1), 0)
+        }
         GLES30.glUseProgram(progFinish)
         bindTex2D(0, linearTexId, progFinish, "uLinearTex")
         bindTex2D(1, halationTexId, progFinish, "uHalationTex")
@@ -815,6 +902,15 @@ class GlesFilmRenderer(
         )
 
         drawFullscreenTriangle()
+        if (gainTarget != null) {
+            // Detach so the pooled final target goes back to a single colour attachment
+            GLES30.glDrawBuffers(1, intArrayOf(GLES30.GL_COLOR_ATTACHMENT0), 0)
+            GLES30.glFramebufferTexture2D(
+                GLES30.GL_FRAMEBUFFER, GLES30.GL_COLOR_ATTACHMENT1, GLES30.GL_TEXTURE_2D, 0, 0
+            )
+            // Make the gain texture readable through its own FBO
+            GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, gainTarget.fboId)
+        }
         GLES30.glFinish()
     }
 
@@ -822,14 +918,21 @@ class GlesFilmRenderer(
      * Renders procedural instant paper borders & perforated 135 filmstrip borders with subtle paper texture
      * instead of bundling 50-150 MB of static 12MP RGBA PNGs.
      */
+    /** Where the photo's top-left corner lands inside the bordered output. */
+    private fun borderImageOffset(borderStyle: BorderStyle, w: Int, h: Int): Pair<Int, Int> = when (borderStyle) {
+        BorderStyle.INSTANT_SQUARE_CREAM, BorderStyle.INSTANT_WIDE_WHITE ->
+            (w * 0.068f).roundToInt() to (w * 0.072f).roundToInt()
+        BorderStyle.FILMSTRIP_135_SPROCKETS -> 0 to (min(w, h) * 0.135f).roundToInt()
+        BorderStyle.NONE -> 0 to 0
+    }
+
     private fun applyProceduralBorder(src: Bitmap, borderStyle: BorderStyle, codeLabel: String): Bitmap {
         if (borderStyle == BorderStyle.NONE) return src
         val w = src.width
         val h = src.height
         return when (borderStyle) {
             BorderStyle.INSTANT_SQUARE_CREAM, BorderStyle.INSTANT_WIDE_WHITE -> {
-                val sidePad = (w * 0.068f).roundToInt()
-                val topPad = (w * 0.072f).roundToInt()
+                val (sidePad, topPad) = borderImageOffset(borderStyle, w, h)
                 val bottomChin = if (borderStyle == BorderStyle.INSTANT_SQUARE_CREAM) {
                     (w * 0.24f).roundToInt()
                 } else {
@@ -860,7 +963,7 @@ class GlesFilmRenderer(
             }
 
             BorderStyle.FILMSTRIP_135_SPROCKETS -> {
-                val stripPad = (min(w, h) * 0.135f).roundToInt()
+                val stripPad = borderImageOffset(borderStyle, w, h).second
                 val outW = w
                 val outH = h + stripPad * 2
                 val out = Bitmap.createBitmap(outW, outH, Bitmap.Config.ARGB_8888)
@@ -1211,7 +1314,7 @@ class GlesFilmRenderer(
         return RenderTarget(fbo[0], tex[0], w, h, fp16)
     }
 
-    private fun readFramebufferToBitmap(target: RenderTarget): Bitmap {
+    private fun readFramebufferToBitmap(target: RenderTarget, reuse: Bitmap? = null): Bitmap {
         GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, target.fboId)
         val rowBytes = target.width * 4
         val neededBytes = rowBytes * target.height
@@ -1250,7 +1353,9 @@ class GlesFilmRenderer(
         }
         buf.position(0)
 
-        val bmp = Bitmap.createBitmap(target.width, target.height, Bitmap.Config.ARGB_8888)
+        val canReuse = reuse != null && !reuse.isRecycled && reuse.isMutable &&
+            reuse.width == target.width && reuse.height == target.height && reuse.config == Bitmap.Config.ARGB_8888
+        val bmp = if (canReuse) reuse!! else Bitmap.createBitmap(target.width, target.height, Bitmap.Config.ARGB_8888)
         bmp.copyPixelsFromBuffer(buf)
         return bmp
     }

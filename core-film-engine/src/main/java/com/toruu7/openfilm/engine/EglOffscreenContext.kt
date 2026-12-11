@@ -123,7 +123,9 @@ class EglOffscreenContext : AutoCloseable {
             EGL14.eglMakeCurrent(display, EGL14.EGL_NO_SURFACE, EGL14.EGL_NO_SURFACE, EGL14.EGL_NO_CONTEXT)
             if (surface != EGL14.EGL_NO_SURFACE) EGL14.eglDestroySurface(display, surface)
             if (context != EGL14.EGL_NO_CONTEXT) EGL14.eglDestroyContext(display, context)
-            EGL14.eglTerminate(display)
+            // No eglTerminate: the default display is shared by every renderer in the process
+            // (still queue, darkroom, live preview); terminating it would kill their contexts too.
+            EGL14.eglReleaseThread()
         }
         display = EGL14.EGL_NO_DISPLAY
         context = EGL14.EGL_NO_CONTEXT

@@ -459,7 +459,9 @@ precision highp sampler2D;
 precision highp sampler3D;
 
 in vec2 vUv;
-out vec4 fragColor;
+layout(location = 0) out vec4 fragColor;
+// Ultra HDR gain map: log2(gain) / log2(GAIN_MAP_MAX_RATIO), only read back when a gain map is requested
+layout(location = 1) out vec4 gainOut;
 
 uniform highp sampler2D uLinearTex;
 uniform highp sampler2D uHalationTex;
@@ -624,6 +626,11 @@ vec2 evalTimestampMask(vec2 uv) {
 vec3 linearToSrgb(vec3 x) {
     vec3 c = clamp(x, 0.0, 1.0);
     return mix(c * 12.92, 1.055 * pow(c, vec3(1.0 / 2.4)) - 0.055, greaterThan(c, vec3(0.0031308)));
+}
+
+vec3 srgbToLinearFinish(vec3 s) {
+    vec3 c = clamp(s, 0.0, 1.0);
+    return mix(c / 12.92, pow((c + 0.055) / 1.055, vec3(2.4)), greaterThan(c, vec3(0.04045)));
 }
 
 // Resolution-independent scanned-negative analog dust specks, micro-lint & hairline scratches
@@ -837,6 +844,15 @@ void main() {
     }
 
     fragColor = vec4(clamp(graded, 0.0, 1.0), 1.0);
+
+    // Ultra HDR gain map: how much brighter the scene really was than this SDR pixel. Only the
+    // highlights the film shoulder rolled off get a gain; midtones and shadows stay at 1x so HDR
+    // displays keep the film look and simply let bright lights glow past SDR white.
+    float sceneLum = dot(max(lin, vec3(0.0)), vec3(0.2126, 0.7152, 0.0722)) * shapeMask;
+    float sdrLum = dot(srgbToLinearFinish(graded), vec3(0.2126, 0.7152, 0.0722));
+    float gain = clamp(sceneLum / max(sdrLum, 0.02), 1.0, 4.0);
+    gain = mix(1.0, gain, smoothstep(0.55, 0.92, sdrLum));
+    gainOut = vec4(vec3(log2(gain) * 0.5), 1.0);
 }
 """
 }
