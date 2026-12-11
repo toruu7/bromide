@@ -36,6 +36,38 @@ class FilmPackUnitTest {
         }
     }
 
+    private fun identityCubeBody(): String = buildString {
+        for (b in 0..1) for (g in 0..1) for (r in 0..1) appendLine("${r.toFloat()} ${g.toFloat()} ${b.toFloat()}")
+    }
+
+    @Test
+    fun parseResolveCubeWithInputRangeBomAndComments() {
+        val cube = "\uFEFFTITLE \"Resolve export\"\n" +
+            "LUT_3D_SIZE 2\n" +
+            "LUT_3D_INPUT_RANGE 0.0 1.0\n" +
+            "LUT_1D_INPUT_RANGE 0.0 1.0\n" +
+            "# full-line comment\n" +
+            identityCubeBody().replaceFirst("\n", "  # trailing comment\n")
+        val parsed = CubeLutParser.parseCube(ByteArrayInputStream(cube.toByteArray()), "resolve.cube")
+        assertEquals(2, parsed.size)
+        assertEquals(0f, parsed.domainMin[0], 0f)
+        assertEquals(1f, parsed.domainMax[2], 0f)
+    }
+
+    @Test
+    fun parseCubeKeepsNonUnitDomain() {
+        val cube = "LUT_3D_SIZE 2\nLUT_3D_INPUT_RANGE -0.25 1.25\n" + identityCubeBody()
+        val parsed = CubeLutParser.parseCube(ByteArrayInputStream(cube.toByteArray()), "wide.cube")
+        assertEquals(-0.25f, parsed.domainMin[1], 1e-6f)
+        assertEquals(1.25f, parsed.domainMax[1], 1e-6f)
+    }
+
+    @Test(expected = IllegalArgumentException::class)
+    fun parseCubeRejectsInvertedDomain() {
+        val cube = "LUT_3D_SIZE 2\nDOMAIN_MIN 1 1 1\nDOMAIN_MAX 0 0 0\n" + identityCubeBody()
+        CubeLutParser.parseCube(ByteArrayInputStream(cube.toByteArray()), "bad.cube")
+    }
+
     @Test
     fun allBuiltInCamerasResolveValidLooks() {
         assertEquals(30, BuiltInCameraCatalog.cameras.size)

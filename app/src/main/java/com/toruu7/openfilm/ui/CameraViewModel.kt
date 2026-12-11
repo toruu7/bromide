@@ -130,6 +130,7 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
 
     private var initialized = false
     private var timerJob: Job? = null
+    private var bannerJob: Job? = null
     private var pinchPhysicalSwitchJob: Job? = null
     private val lensSwitchChannel = Channel<LensRole>(Channel.CONFLATED)
     private val latestRequestedLensRole = AtomicReference<LensRole?>(null)
@@ -977,7 +978,9 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     private fun clearBannerSoon() {
-        viewModelScope.launch {
+        // Restart the timer so an older banner's countdown can't clear a newer message early
+        bannerJob?.cancel()
+        bannerJob = viewModelScope.launch {
             delay(2200)
             _uiState.value = _uiState.value.copy(statusBanner = null)
         }

@@ -60,6 +60,8 @@ class GlesFilmRenderer(
         private const val MAGIC_OF16 = 0x3631464F
         private const val MAGIC_OF08 = 0x3830464F
         private const val MAX_OUTPUT_LONG_EDGE = 3600
+        private val UNIT_DOMAIN_MIN = floatArrayOf(0f, 0f, 0f)
+        private val UNIT_DOMAIN_MAX = floatArrayOf(1f, 1f, 1f)
     }
 
     private val egl = EglOffscreenContext()
@@ -307,6 +309,9 @@ class GlesFilmRenderer(
                 lutTexId = lutTex,
                 lutSize = lut.size,
                 hasLut = true,
+                lutInputSrgb = false,
+                lutDomainMin = lut.domainMin,
+                lutDomainMax = lut.domainMax,
                 filterIntensity = 1.0f,
                 outW = outW,
                 outH = outH,
@@ -395,6 +400,7 @@ class GlesFilmRenderer(
         }
         val lutTexId = if (parsedLut != null) acquireCachedLut3DTexture(parsedLut) else 0
         val hasLut = parsedLut != null && adjustments.filterIntensity > 0.001f
+        val isCustomLut = customLutFile != null && parsedLut != null
 
         val useFp16 = caps.supportsRgba16fFbo
         val texA = acquireRenderTarget(outW, outH, useFp16)
@@ -452,7 +458,8 @@ class GlesFilmRenderer(
             setUniform1f(progIdt, "uHighlights", adjustments.highlights)
             setUniform1f(progIdt, "uShadows", adjustments.shadows)
             // Keep neutral Original 1:1 when no filter is active; smoothly blend scene headroom when a 3D LUT is active
-            setUniform1f(progIdt, "uSdrIdtMix", if (hasLut) adjustments.filterIntensity else 0f)
+            // Imported .cube LUTs take display sRGB, so they get the exact 1:1 inverse instead.
+            setUniform1f(progIdt, "uSdrIdtMix", if (hasLut && !isCustomLut) adjustments.filterIntensity else 0f)
             setUniform1i(progIdt, "uHasSecondFrame", 0)
             setUniform1i(progIdt, "uDoubleExpMode", 0)
             setUniform1i(progIdt, "uSecondDisplayReferred", 0)
@@ -542,6 +549,9 @@ class GlesFilmRenderer(
                 lutTexId = if (lutTexId != 0) lutTexId else dummy3dTex,
                 lutSize = parsedLut?.size ?: 1,
                 hasLut = hasLut,
+                lutInputSrgb = isCustomLut,
+                lutDomainMin = parsedLut?.domainMin ?: UNIT_DOMAIN_MIN,
+                lutDomainMax = parsedLut?.domainMax ?: UNIT_DOMAIN_MAX,
                 filterIntensity = adjustments.filterIntensity,
                 outW = outW,
                 outH = outH,
@@ -708,6 +718,9 @@ class GlesFilmRenderer(
         lutTexId: Int,
         lutSize: Int,
         hasLut: Boolean,
+        lutInputSrgb: Boolean,
+        lutDomainMin: FloatArray,
+        lutDomainMax: FloatArray,
         filterIntensity: Float,
         outW: Int,
         outH: Int,
@@ -751,6 +764,9 @@ class GlesFilmRenderer(
         setUniform2f(progFinish, "uResolution", outW.toFloat(), outH.toFloat())
         setUniform1i(progFinish, "uLutSize", lutSize)
         setUniform1i(progFinish, "uHasLut", if (hasLut) 1 else 0)
+        setUniform1i(progFinish, "uLutInputSrgb", if (lutInputSrgb) 1 else 0)
+        setUniform3f(progFinish, "uLutDomainMin", lutDomainMin[0], lutDomainMin[1], lutDomainMin[2])
+        setUniform3f(progFinish, "uLutDomainMax", lutDomainMax[0], lutDomainMax[1], lutDomainMax[2])
         setUniform1f(progFinish, "uFilterIntensity", filterIntensity)
 
         setUniform1i(progFinish, "uGlowMode", glowMode)
@@ -965,20 +981,39 @@ class GlesFilmRenderer(
     }
 
     private data class LoadedTexture(val texId: Int, val width: Int, val height: Int)
+    private data class StagingPayload(val magic: Int, val width: Int, val height: Int, val data: ByteBuffer)
 
     private fun loadStagingTexture(neg: CapturedNegative): LoadedTexture {
         val file = File(neg.bufferFilePath)
-        val bytes = BufferedInputStream(FileInputStream(file)).use { it.readBytes() }
-        require(bytes.size > 16) { "Staging negative too small: ${file.name}" }
-        val hdr = ByteBuffer.wrap(bytes, 0, 16).order(ByteOrder.LITTLE_ENDIAN)
-        val magic = hdr.int
-        val w = hdr.int
-        val h = hdr.int
-        hdr.int // format tag
-
-        val pixelData = ByteBuffer.allocateDirect(bytes.size - 16).order(ByteOrder.nativeOrder())
-        pixelData.put(bytes, 16, bytes.size - 16)
-        pixelData.position(0)
+        // Stream straight into one direct buffer: reading the whole file into a heap ByteArray first
+        // doubled peak memory (a 12 MP RGBA16F negative is ~96 MB, so ~192 MB transient per shot).
+        val (magic, w, h, pixelData) = FileInputStream(file).channel.use { ch ->
+            val hdr = ByteBuffer.allocate(16).order(ByteOrder.LITTLE_ENDIAN)
+            while (hdr.hasRemaining()) {
+                require(ch.read(hdr) >= 0) { "Staging negative too small: ${file.name}" }
+            }
+            hdr.flip()
+            val magic = hdr.int
+            val w = hdr.int
+            val h = hdr.int
+            hdr.int // format tag
+            val bytesPerPixel = when (magic) {
+                MAGIC_OF16 -> 8
+                MAGIC_OF08 -> 4
+                else -> throw IllegalArgumentException("Unknown staging magic 0x${magic.toString(16)}")
+            }
+            require(w in 1..16384 && h in 1..16384) { "Staging negative ${file.name} has invalid size ${w}x$h" }
+            val payloadBytes = w.toLong() * h * bytesPerPixel
+            require(ch.size() - 16 >= payloadBytes) {
+                "Staging negative ${file.name} truncated: ${ch.size() - 16} bytes for ${w}x$h"
+            }
+            val data = ByteBuffer.allocateDirect(payloadBytes.toInt()).order(ByteOrder.nativeOrder())
+            while (data.hasRemaining()) {
+                require(ch.read(data) >= 0) { "Unexpected end of staging negative ${file.name}" }
+            }
+            data.flip()
+            StagingPayload(magic, w, h, data)
+        }
 
         val tex = IntArray(1)
         GLES30.glGenTextures(1, tex, 0)
@@ -995,7 +1030,6 @@ class GlesFilmRenderer(
                 GLES30.GL_RGBA, GLES30.GL_HALF_FLOAT, pixelData
             )
         } else {
-            require(magic == MAGIC_OF08 || magic == MAGIC_OF16) { "Unknown staging magic 0x${magic.toString(16)}" }
             GLES30.glTexImage2D(
                 GLES30.GL_TEXTURE_2D, 0, GLES30.GL_RGBA8, w, h, 0,
                 GLES30.GL_RGBA, GLES30.GL_UNSIGNED_BYTE, pixelData

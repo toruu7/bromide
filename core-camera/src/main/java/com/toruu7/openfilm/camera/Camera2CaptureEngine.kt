@@ -88,6 +88,7 @@ class Camera2CaptureEngine(
     private val cameraOpsExecutor = Executors.newSingleThreadExecutor { r -> Thread(r, "OpenFilmCam2Ops") }
     private val cameraOpsDispatcher = cameraOpsExecutor.asCoroutineDispatcher()
     private val sessionMutex = Mutex()
+    private val developMutex = Mutex()
     private val switchGeneration = AtomicLong(0L)
     private val previewFrameCounter = AtomicLong(0L)
 
@@ -312,8 +313,11 @@ class Camera2CaptureEngine(
             val surface = previewSurface?.takeIf { it.isValid } ?: return@post
             val activeArray = chars.get(CameraCharacteristics.SENSOR_INFO_ACTIVE_ARRAY_SIZE) ?: return@post
 
-            val cx = (normX.coerceIn(0.05f, 0.95f) * activeArray.width()).roundToInt()
-            val cy = (normY.coerceIn(0.05f, 0.95f) * activeArray.height()).roundToInt()
+            // normX/normY are in the upright (portrait) preview frame, but metering regions live in the
+            // landscape sensor active-array space: undo the preview mirror and sensor rotation first.
+            val (sensorX, sensorY) = uprightPreviewToSensorNorm(normX, normY, chars)
+            val cx = (sensorX.coerceIn(0.05f, 0.95f) * activeArray.width()).roundToInt()
+            val cy = (sensorY.coerceIn(0.05f, 0.95f) * activeArray.height()).roundToInt()
             val half = (minOf(activeArray.width(), activeArray.height()) * 0.08f).roundToInt()
             val rect = Rect(
                 (cx - half).coerceIn(0, activeArray.width() - 1),
@@ -344,6 +348,24 @@ class Camera2CaptureEngine(
                 }
                 session.setRepeatingRequest(repeat.build(), previewCallback, cameraHandler)
             }
+        }
+    }
+
+    /**
+     * Maps a normalized point in the upright portrait preview to normalized sensor (active array)
+     * coordinates. Uses the same mirror-then-rotate convention as the IDT shader, so a tap lands on
+     * the same scene point that ends up at that position in the developed photo.
+     */
+    private fun uprightPreviewToSensorNorm(normX: Float, normY: Float, chars: CameraCharacteristics): Pair<Float, Float> {
+        val sensorOrientation = chars.get(CameraCharacteristics.SENSOR_ORIENTATION) ?: 90
+        val isFront = chars.get(CameraCharacteristics.LENS_FACING) == CameraCharacteristics.LENS_FACING_FRONT
+        val u = if (isFront) 1f - normX else normX
+        val v = normY
+        return when (((sensorOrientation / 90) % 4 + 4) % 4) {
+            1 -> v to (1f - u)
+            2 -> (1f - u) to (1f - v)
+            3 -> (1f - v) to u
+            else -> u to v
         }
     }
 
@@ -917,10 +939,10 @@ class Camera2CaptureEngine(
 
             // Phase A (SHORT LOCK): grab raw/YUV buffers from Camera2 sensor & release camera immediately!
             val acquired = sessionMutex.withLock {
-                val device = cameraDevice ?: return@withLock Result.failure(IllegalStateException("Camera not open"))
-                val session = captureSession ?: return@withLock Result.failure(IllegalStateException("Session not configured"))
-                val chars = activeCharacteristics ?: return@withLock Result.failure(IllegalStateException("No characteristics"))
-                val lens = activeLens ?: return@withLock Result.failure(IllegalStateException("No active lens"))
+                val device = cameraDevice ?: return@withLock Result.failure(CameraNotReadyException("Camera not open"))
+                val session = captureSession ?: return@withLock Result.failure(CameraNotReadyException("Session not configured"))
+                val chars = activeCharacteristics ?: return@withLock Result.failure(CameraNotReadyException("No characteristics"))
+                val lens = activeLens ?: return@withLock Result.failure(CameraNotReadyException("No active lens"))
 
                 _state.value = _state.value.copy(isCapturing = true)
                 try {
@@ -988,7 +1010,7 @@ class Camera2CaptureEngine(
                         )
                     } else {
                         val yuvR = yuvImageReader
-                            ?: return@withLock Result.failure(IllegalStateException("No YUV ImageReader available"))
+                            ?: return@withLock Result.failure(ReaderMismatchException("No YUV ImageReader available"))
                         acquireYuvLocked(
                             device = device,
                             session = session,
@@ -1015,25 +1037,63 @@ class Camera2CaptureEngine(
             request.onShutterReleased?.invoke()
 
             val payload = acquired.getOrElse { err ->
-                activeLens?.let { circuitBreaker.recordCaptureFailure(it.tierKey(), activeTier) }
+                // A camera that is still (re)opening is not a capture-path fault: counting it would let two quick
+                // taps during a lens switch permanently demote the lens from RAW until the next app update.
+                when (err) {
+                    // Tier says YUV but the live session only has a RAW reader: rebuild it so the next shot works.
+                    is ReaderMismatchException -> activeLens?.let { applyCircuitBreakerTier(it, forceReconfigure = true) }
+                    is CameraNotReadyException -> Unit
+                    else -> activeLens?.let { lens ->
+                        circuitBreaker.recordCaptureFailure(lens.tierKey(), activeTier)
+                        applyCircuitBreakerTier(lens)
+                    }
+                }
                 return@withContext Result.failure(err)
             }
 
-            // Phase B (OFF-LOCK COMPUTE): Run native C++20 HDR+ merge or native fast YUV conversion!
-            val developed = when (payload) {
-                is AcquiredRawBurst -> developRawBurstOffLock(payload, request, stagingDir)
-                is AcquiredYuvFrame -> developYuvOffLock(payload, request, stagingDir)
+            // Phase B (OFF-LOCK COMPUTE): Run native C++20 HDR+ merge or native fast YUV conversion.
+            // Serialized: a 12 MP merge peaks at several hundred MB of native heap, so two overlapping
+            // merges from quick consecutive shots could get the process killed by the low-memory killer.
+            val developed = developMutex.withLock {
+                when (payload) {
+                    is AcquiredRawBurst -> developRawBurstOffLock(payload, request, stagingDir)
+                    is AcquiredYuvFrame -> developYuvOffLock(payload, request, stagingDir)
+                }
             }
 
             if (developed.isSuccess) {
                 circuitBreaker.disarmSentinelSuccess(payload.lens.tierKey())
             } else {
-                val nextTier = circuitBreaker.recordCaptureFailure(payload.lens.tierKey(), payload.effectiveTier)
-                activeTier = nextTier
-                _state.value = _state.value.copy(activeTier = nextTier)
+                circuitBreaker.recordCaptureFailure(payload.lens.tierKey(), payload.effectiveTier)
+                applyCircuitBreakerTier(payload.lens)
             }
             developed
         }
+
+    /** The camera was not ready to capture (closed, reopening or mid-switch); not a tier fault. */
+    private open class CameraNotReadyException(message: String) : IllegalStateException(message)
+
+    /** The session was configured for a different tier's ImageReader than the one now requested. */
+    private class ReaderMismatchException(message: String) : CameraNotReadyException(message)
+
+    /**
+     * Re-reads the circuit breaker after a recorded failure. If the lens was demoted to a tier whose
+     * ImageReader differs from the live session (RAW -> YUV), the session is rebuilt; otherwise the
+     * next capture would keep failing with "No YUV ImageReader available" until the user switched lens.
+     */
+    private fun applyCircuitBreakerTier(lens: LensDescriptor, forceReconfigure: Boolean = false) {
+        if (activeLens?.tierKey() != lens.tierKey()) return
+        val (resolved, reason) = circuitBreaker.resolveTier(lens.tierKey(), lens.defaultCaptureTier)
+        if (resolved == activeTier && !forceReconfigure) return
+        activeTier = resolved
+        activeFallbackReason = reason
+        _state.value = _state.value.copy(activeTier = resolved, lastFallbackReason = reason)
+        val needsRaw = resolved == CaptureTier.HDR_PLUS_RAW || resolved == CaptureTier.SINGLE_RAW
+        val readerMatches = if (needsRaw) rawImageReader != null else yuvImageReader != null
+        if ((!readerMatches || forceReconfigure) && !isPaused) {
+            recoveryScope.launch { openLensWithRetry(lens, expectedGen = switchGeneration.get()) }
+        }
+    }
 
     private sealed interface AcquiredPayload {
         val lens: LensDescriptor
@@ -1060,6 +1120,7 @@ class Camera2CaptureEngine(
         val noiseShot: Float,
         val noiseRead: Float,
         val hdrUnderexposeEv: Float,
+        val userEvBias: Float,
         val optionalDngPath: String?,
         val orientation: CaptureOrientationMetadata,
         val iso: Int,
@@ -1141,7 +1202,8 @@ class Camera2CaptureEngine(
         captureStartMs: Long
     ): Result<AcquiredPayload> {
         val hdrUnderexposeEv = if (burstCount > 1) -0.65f else 0.0f
-        val totalEv = (currentEvBias + request.evBias - request.ndStops + hdrUnderexposeEv).coerceIn(-3.0f, 3.0f)
+        val userEvBias = (currentEvBias + request.evBias - request.ndStops).coerceIn(-3.0f, 3.0f)
+        val totalEv = (userEvBias + hdrUnderexposeEv).coerceIn(-3.0f, 3.0f)
 
         val requests = List(burstCount) {
             device.createCaptureRequest(CameraDevice.TEMPLATE_STILL_CAPTURE).apply {
@@ -1271,7 +1333,7 @@ class Camera2CaptureEngine(
                     rowStrides = strides,
                     cfaPattern = cfa,
                     whiteLevel = whiteLevel,
-                    blackLevels = extractBlackLevels(chars, refResult, physRes),
+                    blackLevels = extractBlackLevels(chars, refResult, physRes, cfa),
                     wbGains = extractWbGains(refResult, physRes, request.wbKelvin ?: currentWbKelvin),
                     ccm = extractLinearSrgbCcm(chars, refResult, physRes),
                     lscArray = lscArray,
@@ -1280,6 +1342,7 @@ class Camera2CaptureEngine(
                     noiseShot = noiseShot,
                     noiseRead = noiseRead,
                     hdrUnderexposeEv = hdrUnderexposeEv,
+                    userEvBias = userEvBias,
                     optionalDngPath = dngPath,
                     orientation = buildOrientationMetadata(chars, refResult, physRes, lens, request.deviceRotationDegrees),
                     iso = getMeta(refResult, physRes, CaptureResult.SENSOR_SENSITIVITY) ?: lastPreviewIso,
@@ -1446,6 +1509,7 @@ class Camera2CaptureEngine(
             exposureScale = exposureScale,
             shadowBoost = deviceOverride.shadowBoost,
             chromaDenoise = deviceOverride.chromaDenoise,
+            targetEvBias = raw.userEvBias,
             outputPath = outNegFile.absolutePath
         )
         val mergeEndMs = SystemClock.elapsedRealtime()
@@ -1455,7 +1519,8 @@ class Camera2CaptureEngine(
         }
 
         val proxyFile = File(stagingDir, "${request.shotId}_proxy.jpg")
-        generateProxyFromOf16(outNegFile, raw.width, raw.height, raw.orientation, proxyFile)
+        // The native merge crops odd dimensions to even before writing the .of16 buffer
+        generateProxyFromOf16(outNegFile, raw.width and 1.inv(), raw.height and 1.inv(), raw.orientation, proxyFile)
 
         val resolvedTier = if (mergeOut.mergedFrames > 1) CaptureTier.HDR_PLUS_RAW else CaptureTier.SINGLE_RAW
         val trace = CaptureTrace(
@@ -1756,16 +1821,27 @@ class Camera2CaptureEngine(
         )
     }
 
-    private fun extractBlackLevels(chars: CameraCharacteristics, res: TotalCaptureResult, physRes: CaptureResult?): FloatArray {
-        val dyn = getMeta(res, physRes, CaptureResult.SENSOR_DYNAMIC_BLACK_LEVEL)
-        if (dyn != null && dyn.size >= 4) return floatArrayOf(dyn[0], dyn[1], dyn[2], dyn[3])
-        val pattern = chars.get(CameraCharacteristics.SENSOR_BLACK_LEVEL_PATTERN)
-        if (pattern != null) {
-            val out = IntArray(4)
-            pattern.copyTo(out, 0)
-            return floatArrayOf(out[0].toFloat(), out[1].toFloat(), out[2].toFloat(), out[3].toFloat())
-        }
-        return floatArrayOf(64f, 64f, 64f, 64f)
+    /**
+     * Returns black levels ordered (R, Gr, Gb, B) as the native merge expects. Camera2 reports both
+     * SENSOR_DYNAMIC_BLACK_LEVEL and SENSOR_BLACK_LEVEL_PATTERN in 2x2 CFA *position* order
+     * (row-major: (0,0), (1,0), (0,1), (1,1)), which only matches channel order on RGGB sensors.
+     */
+    private fun extractBlackLevels(
+        chars: CameraCharacteristics,
+        res: TotalCaptureResult,
+        physRes: CaptureResult?,
+        cfaPattern: Int
+    ): FloatArray {
+        val positional: FloatArray = getMeta(res, physRes, CaptureResult.SENSOR_DYNAMIC_BLACK_LEVEL)
+            ?.takeIf { it.size >= 4 }
+            ?.let { floatArrayOf(it[0], it[1], it[2], it[3]) }
+            ?: chars.get(CameraCharacteristics.SENSOR_BLACK_LEVEL_PATTERN)?.let { pattern ->
+                val out = IntArray(4)
+                pattern.copyTo(out, 0)
+                floatArrayOf(out[0].toFloat(), out[1].toFloat(), out[2].toFloat(), out[3].toFloat())
+            }
+            ?: return floatArrayOf(64f, 64f, 64f, 64f)
+        return positionalBlackLevelsToChannelOrder(positional, cfaPattern)
     }
 
     private fun extractWbGains(res: TotalCaptureResult, physRes: CaptureResult?, manualKelvin: Int?): FloatArray {

@@ -526,6 +526,10 @@ HdrPlusResult processRawBurstToLinearRgba16f(
         });
     }
 
+    // Alignment pyramids (~1.3x a quarter-res float plane per frame) are no longer needed
+    pyramids.clear();
+    pyramids.shrink_to_fit();
+
     // 3. Apply Lens Shading Correction + Preserve Raw Saturation Mask for Highlight Reconstruction
     // Normalize WB gains relative to minimum gain so highlights stay >= 1.0 in linear light!
     const float rawWbR = std::max(0.25f, params.wbGains[0]);
@@ -768,7 +772,7 @@ HdrPlusResult processRawBurstToLinearRgba16f(
     const float geoMeanLum = std::exp2(static_cast<float>(sumLogLum / std::max(1, logCount)));
     const float exposedGeoMean = geoMeanLum * expScale;
     // Target 0.145 linear middle grey (~0.42 sRGB): rich film density with preserved highlight headroom > 1.0.
-    const float targetGrey = 0.145f;
+    const float targetGrey = 0.145f * std::exp2(clampf(params.targetEvBias, -3.0f, 3.0f));
     const float autoGain = clampf(targetGrey / std::max(0.035f, exposedGeoMean), 0.68f, 1.48f);
     const float globalScale = expScale * autoGain;
     const float shadowBoost = clampf(params.shadowBoost, 0.0f, 1.0f);

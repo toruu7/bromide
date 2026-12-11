@@ -470,6 +470,9 @@ uniform highp sampler3D uLutTex;
 uniform vec2 uResolution;
 uniform int uLutSize;
 uniform int uHasLut;
+uniform int uLutInputSrgb;   // 0 = OpenFilm log shaper (built-in looks), 1 = display sRGB (imported .cube LUTs)
+uniform vec3 uLutDomainMin;  // .cube DOMAIN_MIN / LUT_3D_INPUT_RANGE
+uniform vec3 uLutDomainMax;
 uniform float uFilterIntensity;
 
 // Optical Glow / Black & White Pro-Mist + Halation + Star + Flash Gel + Light Leak
@@ -778,8 +781,13 @@ void main() {
     vec3 neutralSrgb = linearToSrgb(rolledLin);
     vec3 graded;
     if (uHasLut == 1 && uFilterIntensity > 0.001) {
-        vec3 shaped = log(1.0 + SHAPER_K * clamp(lin, 0.0, 8.0)) * SHAPER_INV_LN_MAX;
-        vec3 lutOut = sampleLut3DTrilinear(shaped);
+        // Built-in looks are baked against the OpenFilm shaper; third-party .cube files expect
+        // display-referred sRGB, the same encoding they were authored on in Lightroom / Resolve.
+        vec3 lutIn = (uLutInputSrgb == 1)
+            ? linearToSrgb(lin)
+            : log(1.0 + SHAPER_K * clamp(lin, 0.0, 8.0)) * SHAPER_INV_LN_MAX;
+        lutIn = (lutIn - uLutDomainMin) / max(uLutDomainMax - uLutDomainMin, vec3(1e-5));
+        vec3 lutOut = sampleLut3DTrilinear(lutIn);
         graded = mix(neutralSrgb, lutOut, clamp(uFilterIntensity, 0.0, 1.0));
     } else {
         graded = neutralSrgb;

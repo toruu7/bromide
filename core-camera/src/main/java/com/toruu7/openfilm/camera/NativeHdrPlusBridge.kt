@@ -46,6 +46,7 @@ object NativeHdrPlusBridge {
         exposureScale: Float,
         shadowBoost: Float,
         chromaDenoise: Float,
+        targetEvBias: Float,
         outputPath: String
     ): HdrPlusMergeOutput {
         if (!ensureLoaded()) {
@@ -69,6 +70,7 @@ object NativeHdrPlusBridge {
             exposureScale,
             shadowBoost,
             chromaDenoise,
+            targetEvBias,
             outputPath
         )
         return HdrPlusMergeOutput(
@@ -130,6 +132,7 @@ object NativeHdrPlusBridge {
         exposureScale: Float,
         shadowBoost: Float,
         chromaDenoise: Float,
+        targetEvBias: Float,
         outputPath: String
     ): FloatArray
 }

@@ -45,6 +45,7 @@ class MainActivity : ComponentActivity(), SensorEventListener {
     private val viewModel: CameraViewModel by viewModels()
     private val hasCameraPermission = mutableStateOf(false)
     private var savedBrightness: Float = WindowManager.LayoutParams.BRIGHTNESS_OVERRIDE_NONE
+    private var brightnessBoosted = false
     private var orientationListener: OrientationEventListener? = null
     private var sensorManager: SensorManager? = null
     private var gravitySensor: Sensor? = null
@@ -210,7 +211,10 @@ class MainActivity : ComponentActivity(), SensorEventListener {
         if (hasCameraPermission.value &&
             (keyCode == KeyEvent.KEYCODE_VOLUME_DOWN || keyCode == KeyEvent.KEYCODE_VOLUME_UP)
         ) {
-            viewModel.capturePhoto(::setFrontFlashBrightness)
+            // Holding the key auto-repeats onKeyDown: only the initial press is a shutter press
+            if (event?.repeatCount == 0) {
+                viewModel.capturePhoto(::setFrontFlashBrightness)
+            }
             return true
         }
         return super.onKeyDown(keyCode, event)
@@ -218,6 +222,10 @@ class MainActivity : ComponentActivity(), SensorEventListener {
 
     private fun setFrontFlashBrightness(boost: Boolean) {
         runOnUiThread {
+            // Boost/restore must stay paired: a second boost would save 1.0 as the "original"
+            // brightness and leave the screen stuck at full brightness after the selfie flash.
+            if (boost == brightnessBoosted) return@runOnUiThread
+            brightnessBoosted = boost
             val lp = window.attributes
             if (boost) {
                 savedBrightness = lp.screenBrightness

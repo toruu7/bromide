@@ -48,14 +48,17 @@ Java_com_toruu7_openfilm_camera_NativeHdrPlusBridge_nativeMergeRawBurstToFile(
     jfloat exposureScale,
     jfloat shadowBoost,
     jfloat chromaDenoise,
+    jfloat targetEvBias,
     jstring outputPathStr
 ) {
     // Returns float[8]: [ok(1/0), anchorIdx, mergedFrames, rejectionRatio, nanCount, meanLum, peakLum, clippedRatio]
     jfloat stats[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
     jfloatArray outArr = env->NewFloatArray(8);
+    if (!outArr) return nullptr; // OutOfMemoryError already pending
 
     const jsize frameCount = env->GetArrayLength(frameBuffers);
-    if (frameCount <= 0 || width < 16 || height < 16) {
+    if (frameCount <= 0 || width < 16 || height < 16 ||
+        !rowStridesBytes || env->GetArrayLength(rowStridesBytes) < frameCount) {
         env->SetFloatArrayRegion(outArr, 0, 8, stats);
         return outArr;
     }
@@ -68,7 +71,14 @@ Java_com_toruu7_openfilm_camera_NativeHdrPlusBridge_nativeMergeRawBurstToFile(
         jobject bufObj = env->GetObjectArrayElement(frameBuffers, i);
         if (!bufObj) continue;
         auto* ptr = static_cast<const uint16_t*>(env->GetDirectBufferAddress(bufObj));
-        if (!ptr) {
+        const jlong capacityBytes = env->GetDirectBufferCapacity(bufObj);
+        // The merge reads `height` rows of `width` samples at `rowStride` bytes apart; reject buffers
+        // that are too small so a stride/size mismatch can't turn into an out-of-bounds native read.
+        const int64_t neededBytes = static_cast<int64_t>(strides[i]) * (height - 1) + static_cast<int64_t>(width) * 2;
+        if (!ptr || strides[i] < width * 2 || capacityBytes < neededBytes) {
+            LOGE("Skipping RAW frame %d: buffer %lld bytes, stride %d, need %lld",
+                 static_cast<int>(i), static_cast<long long>(capacityBytes), static_cast<int>(strides[i]),
+                 static_cast<long long>(neededBytes));
             env->DeleteLocalRef(bufObj);
             continue;
         }
@@ -98,6 +108,7 @@ Java_com_toruu7_openfilm_camera_NativeHdrPlusBridge_nativeMergeRawBurstToFile(
     params.exposureScale = exposureScale;
     params.shadowBoost = shadowBoost;
     params.chromaDenoiseStrength = chromaDenoise;
+    params.targetEvBias = targetEvBias;
 
     if (blackLevelArr && env->GetArrayLength(blackLevelArr) >= 4) {
         env->GetFloatArrayRegion(blackLevelArr, 0, 4, params.blackLevel);
@@ -169,6 +180,20 @@ Java_com_toruu7_openfilm_camera_NativeHdrPlusBridge_nativeConvertYuv420ToOf08Fil
     auto* uPtr = static_cast<const uint8_t*>(env->GetDirectBufferAddress(uBufObj));
     auto* vPtr = static_cast<const uint8_t*>(env->GetDirectBufferAddress(vBufObj));
     if (!yPtr || !uPtr || !vPtr || width <= 0 || height <= 0) return -1.0f;
+    {
+        // Bounds-check every plane against the strides we are about to walk
+        const int64_t chromaRows = (height + 1) / 2;
+        const int64_t chromaLast = static_cast<int64_t>((width - 1) >> 1) * uvPixelStride + 1;
+        const int64_t needY = static_cast<int64_t>(yRowStride) * (height - 1) + width;
+        const int64_t needUv = static_cast<int64_t>(uvRowStride) * (chromaRows - 1) + chromaLast;
+        if (yRowStride < width || uvPixelStride < 1 ||
+            env->GetDirectBufferCapacity(yBufObj) < needY ||
+            env->GetDirectBufferCapacity(uBufObj) < needUv ||
+            env->GetDirectBufferCapacity(vBufObj) < needUv) {
+            LOGE("YUV plane buffers smaller than strides imply; refusing conversion");
+            return -1.0f;
+        }
+    }
 
     const size_t totalPixels = static_cast<size_t>(width) * static_cast<size_t>(height);
     std::vector<uint8_t> rgba(totalPixels * 4);

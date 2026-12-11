@@ -41,6 +41,10 @@ struct HdrPlusParams {
 
     // Exposure lift / local shadow lift while preserving L > 1.0 specular headroom
     float exposureScale = 1.0f;
+    // Exposure bias the user dialed in (EV dial, ND filter), in stops. The sensor was already exposed
+    // with this bias, so auto-exposure normalization must aim for a correspondingly shifted grey
+    // instead of pulling the image back to the neutral target.
+    float targetEvBias = 0.0f;
     float shadowBoost = 0.38f;
     float chromaDenoiseStrength = 0.35f;
 };

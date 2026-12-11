@@ -241,8 +241,16 @@ fun OpticalViewfinder(
                 detectTapGestures { offset ->
                     focusPoint = offset
                     focusTriggerId++
-                    val nx = (offset.x / size.width.coerceAtLeast(1)).coerceIn(0f, 1f)
-                    val ny = (offset.y / size.height.coerceAtLeast(1)).coerceIn(0f, 1f)
+                    // The TextureView center-crops the preview buffer (see applyCenterCropTransform), so
+                    // convert the tap from view space into normalized coordinates of the full preview frame.
+                    val viewW = size.width.coerceAtLeast(1).toFloat()
+                    val viewH = size.height.coerceAtLeast(1).toFloat()
+                    val bufferAspectPortrait = minOf(latestBufW, latestBufH).toFloat() / maxOf(latestBufW, latestBufH).toFloat()
+                    val viewAspect = viewW / viewH
+                    val cropScaleX = if (viewAspect > bufferAspectPortrait) 1f else bufferAspectPortrait / viewAspect
+                    val cropScaleY = if (viewAspect > bufferAspectPortrait) viewAspect / bufferAspectPortrait else 1f
+                    val nx = (0.5f + (offset.x / viewW - 0.5f) / cropScaleX).coerceIn(0f, 1f)
+                    val ny = (0.5f + (offset.y / viewH - 0.5f) / cropScaleY).coerceIn(0f, 1f)
                     onTapFocus(nx, ny)
                 }
             }

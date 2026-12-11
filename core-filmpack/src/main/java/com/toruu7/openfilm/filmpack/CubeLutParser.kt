@@ -140,8 +140,9 @@ object CubeLutParser {
         input.bufferedReader().useLines { lines ->
             for (rawLine in lines) {
                 lineNo++
-                val line = rawLine.trim()
-                if (line.isEmpty() || line.startsWith("#")) continue
+                // Drop a UTF-8 byte-order mark (common in Windows-exported LUTs) and trailing comments
+                val line = rawLine.removePrefix("\uFEFF").substringBefore('#').trim()
+                if (line.isEmpty()) continue
 
                 when {
                     line.startsWith("TITLE", ignoreCase = true) -> continue
@@ -165,6 +166,22 @@ object CubeLutParser {
                     }
                     line.startsWith("LUT_1D_SIZE", ignoreCase = true) -> {
                         throw IllegalArgumentException("$sourceName:$lineNo 1D LUTs are not supported; expected LUT_3D_SIZE")
+                    }
+                    line.startsWith("LUT_3D_INPUT_RANGE", ignoreCase = true) -> {
+                        // DaVinci Resolve form: "LUT_3D_INPUT_RANGE <min> <max>", same range on all channels
+                        val parts = line.split(Regex("\\s+"))
+                        val lo = parts.getOrNull(1)?.toFloatOrNull()
+                        val hi = parts.getOrNull(2)?.toFloatOrNull()
+                        if (lo == null || hi == null || !lo.isFinite() || !hi.isFinite() || hi <= lo) {
+                            throw IllegalArgumentException("$sourceName:$lineNo invalid LUT_3D_INPUT_RANGE: $line")
+                        }
+                        domainMin = floatArrayOf(lo, lo, lo)
+                        domainMax = floatArrayOf(hi, hi, hi)
+                    }
+                    line[0].isLetter() -> {
+                        // Unknown keyword (e.g. LUT_1D_INPUT_RANGE, vendor metadata): ignore rather than
+                        // misreading it as an RGB row and rejecting an otherwise valid file
+                        continue
                     }
                     else -> {
                         val arr = out ?: throw IllegalArgumentException(
@@ -191,6 +208,13 @@ object CubeLutParser {
             throw IllegalArgumentException(
                 "$sourceName incomplete LUT: expected $expectedEntries entries, got $actualEntries"
             )
+        }
+        for (c in 0 until 3) {
+            if (domainMax[c] <= domainMin[c]) {
+                throw IllegalArgumentException(
+                    "$sourceName DOMAIN_MAX must be greater than DOMAIN_MIN (channel $c: ${domainMin[c]} .. ${domainMax[c]})"
+                )
+            }
         }
         return ParsedLut3D(size = size, domainMin = domainMin, domainMax = domainMax, rgbaFloats = finalArr)
     }

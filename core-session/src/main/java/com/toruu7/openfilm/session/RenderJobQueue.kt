@@ -26,6 +26,8 @@ import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.flow.updateAndGet
 import kotlinx.coroutines.launch
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.encodeToString
@@ -75,6 +77,9 @@ class RenderJobQueue(
     companion object {
         private const val TAG = "OpenFilmQueue"
         private const val MAX_QUEUED_JOBS = 8
+        // A job that has started rendering this many times without finishing is assumed to crash the
+        // process (e.g. a GPU driver fault) and is dropped instead of being retried on every launch.
+        private const val MAX_RENDER_ATTEMPTS = 2
     }
 
     private val json = Json { ignoreUnknownKeys = true }
@@ -139,10 +144,12 @@ class RenderJobQueue(
      */
     fun removeItemsByUris(uris: Set<Uri>) {
         if (uris.isEmpty()) return
-        val current = _filmRoll.value
-        val toRemove = current.filter { it.savedUri != null && it.savedUri in uris }
+        var toRemove: List<FilmRollItem> = emptyList()
+        _filmRoll.update { current ->
+            toRemove = current.filter { it.savedUri != null && it.savedUri in uris }
+            if (toRemove.isEmpty()) current else current - toRemove.toSet()
+        }
         if (toRemove.isEmpty()) return
-        _filmRoll.value = current.filterNot { it.savedUri != null && it.savedUri in uris }
         ioScope.launch {
             toRemove.forEach { item ->
                 item.proxyPath?.let { path -> runCatching { File(path).delete() } }
@@ -156,16 +163,17 @@ class RenderJobQueue(
      */
     fun pruneMissingSavedItems(existingUris: Set<Uri>) {
         val now = System.currentTimeMillis()
-        val current = _filmRoll.value
-        val stale = current.filter { item ->
-            !item.isDeveloping &&
-                item.savedUri != null &&
-                item.savedUri !in existingUris &&
-                (now - item.timestampMs) > 4_000L
+        var stale: List<FilmRollItem> = emptyList()
+        _filmRoll.update { current ->
+            stale = current.filter { item ->
+                !item.isDeveloping &&
+                    item.savedUri != null &&
+                    item.savedUri !in existingUris &&
+                    (now - item.timestampMs) > 4_000L
+            }
+            if (stale.isEmpty()) current else current - stale.toSet()
         }
         if (stale.isEmpty()) return
-        val staleIds = stale.map { it.jobId }.toSet()
-        _filmRoll.value = current.filterNot { it.jobId in staleIds }
         ioScope.launch {
             stale.forEach { item ->
                 item.proxyPath?.let { path -> runCatching { File(path).delete() } }
@@ -189,10 +197,12 @@ class RenderJobQueue(
             savedUri = null,
             timestampMs = job.primary.captureTimestampMs
         )
-        _filmRoll.value = (listOf(item) + _filmRoll.value).take(60)
-        _pendingCount.value = _pendingCount.value + 1
+        // enqueue() runs on the main thread while the GL worker updates the same flows when a job
+        // finishes, so every read-modify-write goes through update {} to avoid lost updates.
+        _filmRoll.update { (listOf(item) + it).take(60) }
+        val pending = _pendingCount.updateAndGet { it + 1 }
 
-        FilmDevelopmentService.startForActiveQueue(context, _pendingCount.value)
+        FilmDevelopmentService.startForActiveQueue(context, pending)
         jobChannel.trySend(job)
         return true
     }
@@ -205,8 +215,13 @@ class RenderJobQueue(
                 file.delete()
                 continue
             }
+            if (readAttemptCount(job.jobId) >= MAX_RENDER_ATTEMPTS) {
+                Log.e(TAG, "Dropping render job ${job.jobId}: it crashed the process $MAX_RENDER_ATTEMPTS times")
+                discardJobFiles(job)
+                continue
+            }
             val profile = BuiltInCameraCatalog.cameraById(job.cameraProfileId)
-            _filmRoll.value = _filmRoll.value + FilmRollItem(
+            _filmRoll.update { it + FilmRollItem(
                 jobId = job.jobId,
                 cameraName = profile.displayName,
                 captureTierBadge = job.primary.captureTier.displayBadge,
@@ -214,8 +229,8 @@ class RenderJobQueue(
                 proxyPath = job.primary.proxyThumbnailPath,
                 savedUri = null,
                 timestampMs = job.primary.captureTimestampMs
-            )
-            _pendingCount.value = _pendingCount.value + 1
+            ) }
+            _pendingCount.update { it + 1 }
             jobChannel.trySend(job)
         }
     }
@@ -227,6 +242,9 @@ class RenderJobQueue(
         var errorMsg: String? = null
         var filmMs = 0L
         var encodeMs = 0L
+        // Persist the attempt before touching the GPU: if the driver takes the process down, the
+        // next launch sees the counter and gives up on this job instead of crash-looping.
+        writeAttemptCount(job.jobId, readAttemptCount(job.jobId) + 1)
 
         try {
             val finalBitmap: Bitmap = when (job.kind) {
@@ -286,24 +304,44 @@ class RenderJobQueue(
             )
             traceStore.record(finalTrace)
 
-            _filmRoll.value = _filmRoll.value.map { item ->
-                if (item.jobId == job.jobId) {
-                    item.copy(isDeveloping = false, savedUri = savedUri, error = errorMsg)
-                } else item
+            _filmRoll.update { items ->
+                items.map { item ->
+                    if (item.jobId == job.jobId) {
+                        item.copy(isDeveloping = false, savedUri = savedUri, error = errorMsg)
+                    } else item
+                }
             }
 
-            File(queueDir, "${job.jobId}.json").delete()
-            runCatching { File(job.primary.bufferFilePath).delete() }
-            job.secondary?.let { runCatching { File(it.bufferFilePath).delete() } }
+            discardJobFiles(job)
 
-            val remaining = (_pendingCount.value - 1).coerceAtLeast(0)
-            _pendingCount.value = remaining
+            val remaining = _pendingCount.updateAndGet { (it - 1).coerceAtLeast(0) }
             if (remaining == 0) {
                 FilmDevelopmentService.stopIfIdle(context)
             } else {
                 FilmDevelopmentService.startForActiveQueue(context, remaining)
             }
         }
+    }
+
+    private fun attemptFile(jobId: String) = File(queueDir, "$jobId.attempts")
+
+    private fun readAttemptCount(jobId: String): Int =
+        runCatching { attemptFile(jobId).readText().trim().toInt() }.getOrDefault(0)
+
+    private fun writeAttemptCount(jobId: String, count: Int) {
+        runCatching { attemptFile(jobId).writeText(count.toString()) }
+    }
+
+    /** Deletes a job's manifest, attempt counter and staged buffers, including an unpublished DNG. */
+    private fun discardJobFiles(job: RenderJob) {
+        File(queueDir, "${job.jobId}.json").delete()
+        attemptFile(job.jobId).delete()
+        for (neg in listOfNotNull(job.primary, job.secondary)) {
+            runCatching { File(neg.bufferFilePath).delete() }
+            neg.optionalDngPath?.let { runCatching { File(it).delete() } }
+        }
+        // The secondary (first exposure / left half) proxy is never shown in the roll, so drop it too.
+        job.secondary?.proxyThumbnailPath?.let { runCatching { File(it).delete() } }
     }
 
     private fun isBitmapCompletelyBlack(bmp: Bitmap): Boolean {
@@ -366,6 +404,17 @@ class RenderJobQueue(
                     ExifInterface.TAG_EXPOSURE_TIME,
                     (job.primary.exposureTimeNs / 1_000_000_000.0).toString()
                 )
+                if (job.primary.aperture > 0f) {
+                    exif.setAttribute(ExifInterface.TAG_F_NUMBER, "%.1f".format(Locale.US, job.primary.aperture))
+                }
+                if (job.primary.focalLengthMm > 0f) {
+                    exif.setAttribute(
+                        ExifInterface.TAG_FOCAL_LENGTH,
+                        "${(job.primary.focalLengthMm * 1000f).toInt()}/1000"
+                    )
+                }
+                // 0x1 = flash fired, 0x10 = compulsory flash suppression (flash did not fire)
+                exif.setAttribute(ExifInterface.TAG_FLASH, if (job.primary.flashFired) "1" else "16")
                 exif.setAttribute(
                     ExifInterface.TAG_USER_COMMENT,
                     "openfilm:v1 profile=${job.cameraProfileId} tier=${job.primary.captureTier.name} merged=${job.primary.mergedFrameCount}"
