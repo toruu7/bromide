@@ -1,6 +1,13 @@
 package com.toruu7.openfilm.ui
 
+import android.net.Uri
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.animateColorAsState
+import androidx.compose.foundation.ExperimentalFoundationApi
+import androidx.compose.foundation.combinedClickable
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.TextButton
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -68,7 +75,7 @@ import com.toruu7.openfilm.ui.theme.appleClickable
  * - Signature bottom circular glass lens & accessory rail (Mist, Fisheye, Prism, Star, Light Leak orb, Date 31)
  * - Centered circular chevron-down dismiss button
  */
-@OptIn(ExperimentalMaterial3Api::class)
+@OptIn(ExperimentalMaterial3Api::class, ExperimentalFoundationApi::class)
 @Composable
 fun CameraShelfSheet(
     selected: CameraProfile,
@@ -82,10 +89,19 @@ fun CameraShelfSheet(
     onToggleTimestamp: () -> Unit,
     onToggleBorder: () -> Unit,
     onOpenFullOptics: () -> Unit,
-    onDismiss: () -> Unit
+    onDismiss: () -> Unit,
+    customLuts: List<CustomLutEntry> = emptyList(),
+    activeCustomLutPath: String? = null,
+    onSelectCustomLut: (CustomLutEntry?) -> Unit = {},
+    onDeleteCustomLut: (CustomLutEntry) -> Unit = {},
+    onImportCustomLut: (Uri) -> Unit = {}
 ) {
     val haptic = LocalHapticFeedback.current
     var selectedFamily by remember { mutableStateOf<CameraFamily?>(null) }
+    var lutPendingDelete by remember { mutableStateOf<CustomLutEntry?>(null) }
+    val lutPicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+        if (uri != null) onImportCustomLut(uri)
+    }
 
     val visibleCameras = remember(selectedFamily) {
         if (selectedFamily == null) {
@@ -233,6 +249,55 @@ fun CameraShelfSheet(
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis,
                             textAlign = TextAlign.Center
+                        )
+                    }
+                }
+            }
+
+            Spacer(Modifier.height(12.dp))
+
+            // Imported .cube looks: tap to shoot with one instead of the camera's own look, tap
+            // again to go back; long-press to delete. "+ .cube" imports a new one.
+            Text(
+                text = "My LUTs",
+                style = MaterialTheme.typography.labelMedium,
+                color = OpenFilmColors.EngravedSilver
+            )
+            Spacer(Modifier.height(6.dp))
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .horizontalScroll(rememberScrollState()),
+                horizontalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                FamilyFilterTab("+ .cube", false) {
+                    haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                    lutPicker.launch(arrayOf("*/*"))
+                }
+                customLuts.forEach { entry ->
+                    val active = entry.path == activeCustomLutPath
+                    Box(
+                        modifier = Modifier
+                            .clip(CircleShape)
+                            .background(if (active) OpenFilmColors.MeterAmber else OpenFilmColors.DeckSurface)
+                            .combinedClickable(
+                                onClick = {
+                                    haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                    onSelectCustomLut(if (active) null else entry)
+                                },
+                                onLongClick = {
+                                    haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                                    lutPendingDelete = entry
+                                }
+                            )
+                            .padding(horizontal = 12.dp, vertical = 7.dp)
+                    ) {
+                        Text(
+                            text = entry.name,
+                            style = MaterialTheme.typography.labelMedium,
+                            color = if (active) OpenFilmColors.PureBlack else OpenFilmColors.Ivory,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
                         )
                     }
                 }
@@ -439,6 +504,23 @@ fun CameraShelfSheet(
                 }
             }
         }
+    }
+
+    lutPendingDelete?.let { entry ->
+        AlertDialog(
+            onDismissRequest = { lutPendingDelete = null },
+            title = { Text("Delete ${entry.name}?") },
+            text = { Text("The LUT file is removed from Bromide. Photos already taken with it are not affected.") },
+            confirmButton = {
+                TextButton(onClick = {
+                    onDeleteCustomLut(entry)
+                    lutPendingDelete = null
+                }) { Text("Delete") }
+            },
+            dismissButton = {
+                TextButton(onClick = { lutPendingDelete = null }) { Text("Cancel") }
+            }
+        )
     }
 }
 

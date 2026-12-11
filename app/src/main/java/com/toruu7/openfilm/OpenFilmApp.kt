@@ -23,7 +23,7 @@ class OpenFilmApp : Application() {
         super.onCreate()
         traceStore = CaptureTraceStore(this)
         twoShotStore = TwoShotSessionStore(this)
-        renderQueue = RenderJobQueue(this, traceStore)
+        renderQueue = RenderJobQueue(this, traceStore, BuildConfig.VERSION_NAME)
         darkroomEngine = DarkroomRenderEngine(this)
         captureEngine = Camera2CaptureEngine(this, BuildConfig.VERSION_NAME)
         renderQueue.startIfNeeded()

@@ -10,7 +10,7 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/toruu7/bromide/releases/latest"><img src="https://img.shields.io/badge/Download-v0.1.0%20Universal%20APK-FFB300?style=flat-square&logo=android&logoColor=000000" alt="Download APK" /></a>
+  <a href="https://github.com/toruu7/bromide/releases/latest"><img src="https://img.shields.io/badge/Download-v0.2.0%20Universal%20APK-FFB300?style=flat-square&logo=android&logoColor=000000" alt="Download APK" /></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-GPLv3-1C1C1E?style=flat-square" alt="GPL-3.0 License" /></a>
   <img src="https://img.shields.io/badge/Android-11%20to%2017%20(API%2030%2B)-1C1C1E?style=flat-square" alt="Android 11+" />
   <img src="https://img.shields.io/badge/ABIs-arm64%20%7C%20armv7%20%7C%20x86__64-1C1C1E?style=flat-square" alt="Universal ABIs" />
@@ -48,13 +48,13 @@
 
 Get the signed universal APK (works on `arm64-v8a`, `armeabi-v7a`, and `x86_64` devices running **Android 11 / API 30 or newer**):
 
-- **Direct APK:** [`Bromide-v0.1.0-universal.apk`](https://github.com/toruu7/bromide/releases/download/v0.1.0/Bromide-v0.1.0-universal.apk) (~50 MB)
+- **Direct APK:** [`Bromide-v0.2.0-universal.apk`](https://github.com/toruu7/bromide/releases/download/v0.2.0/Bromide-v0.2.0-universal.apk) (~50 MB)
 - **Releases page:** [github.com/toruu7/bromide/releases](https://github.com/toruu7/bromide/releases)
 
 Install over ADB:
 
 ```bash
-adb install -r Bromide-v0.1.0-universal.apk
+adb install -r Bromide-v0.2.0-universal.apk
 ```
 
 ---
@@ -63,6 +63,9 @@ adb install -r Bromide-v0.1.0-universal.apk
 
 ### RAW HDR+ Capture (`:core-camera`)
 - Captures 10/12-bit `RAW_SENSOR` bursts through Camera2 and merges them natively in C++20 using each sensor's black level, lens shading map, DNG noise profile, and color calibration matrix.
+- Alignment uses overlapping tiles with a raised-cosine merge window, so moving subjects no longer leave block seams, and the merged frame streams to disk in strips instead of one full-size float buffer. Monochrome sensors are handled without demosaicing.
+- Burst exposure is locked from the metered (or manual) shutter and ISO, and the HDR underexposure is recovered from that known offset.
+- **Manual exposure:** the dial has `S` and `ISO` tabs in third stops on cameras that report `MANUAL_SENSOR`; tap-to-focus also meters the tapped point.
 - The shutter unlocks right after the burst finishes while merging and GPU film rendering run in the background queue.
 - Devices or lenses without RAW support fall back automatically from `HDR+ RAW` to `Single RAW`, `10-bit YUV`, `OEM YUV`, or `Safe YUV`, with a per-sensor circuit breaker so failing paths are skipped on future shots.
 - All Camera2 open, close, pause, and lens-switch calls run on a dedicated worker thread (`OpenFilmCam2Ops`) instead of the main UI thread. Rapid taps coalesce through a conflated channel, backgrounding or camera eviction releases hardware cleanly, and a 1.8 s frame watchdog recovers if a vendor HAL stalls silently.
@@ -75,10 +78,15 @@ adb install -r Bromide-v0.1.0-universal.apk
 ### Optical Glow, Halation & Accessories (`:core-film-engine`)
 - Runs 6-level Karis Dual Kawase diffusion pyramids in 16-bit linear float (`RGBA16F`) before the LUT pass for **Black Pro-Mist 1/4 & 1/2**, **White Mist**, **Dream Glow**, and **Cine Halation** with adjustable strength and warmth.
 - Built-in accessories: **Fisheye F** (circular), **Fisheye W** (wide full-frame), **Prism**, **Star** 4/6-ray streaks, **ND -1.5 EV**, **Flash color gels** (plus front screen-fill gels), **Double Exposure** (with a Shot-1 ghost preview), **Half-Frame Diptych**, **Light Leaks**, **Gate Jitter**, **Dust & Scratches**, toggleable **Polaroid / 135 borders**, and a **quartz date stamp**.
+- **Live film look:** the viewfinder can show the selected stock's LUT, contrast and saturation in real time through a GL preview pass (toggle in the overflow menu).
+- **Ultra HDR:** on Android 14+ single-frame shots get an embedded gain map, so bright highlights display brighter on HDR screens while staying correct on SDR ones.
+- **Full-resolution export** (optional) saves at sensor resolution instead of 3600 px, and **location tags** (opt-in) write GPS EXIF.
 - Selected camera, focal length, EV/WB dials, timestamp toggle, border toggle, grid/level tools, and accessories are all saved in `SharedPreferences` across restarts.
 
 ### Darkroom & 120 Hz Film Roll (`:app`)
 - Edit any shot from the Film Roll or import photos from your Gallery. The Darkroom runs on its own EGL thread and reuses uploaded source textures, 3D LUT textures, and preview FBOs for fast scrubbing. Supports all 30 built-in stocks, custom `.cube` LUT imports, glow/halation/texture tools, standard tonal adjustments, and hold-to-compare against the original photo.
+- Undo/redo, copy/paste of edits, and **Paste Edit** in the Film Roll to apply one edit to many selected photos. Saved edits keep the original capture date, camera and GPS EXIF.
+- Imported `.cube` files can also be used as camera looks from the shelf ("My LUTs"), with long-press to delete.
 - The 3-column Film Roll caches thumbnails in a bounded 28 MB `LruCache` using Android's `loadThumbnail` and single-pass `ImageDecoder`, supports multi-select batch share/delete, swipe lightbox browsing, and optional RAW `.dng` saving.
 - Requests the highest display refresh mode (`120 Hz` on supported screens, opting out of Android 15+ VRR downclocking) and releases Camera2 while Film Roll, Lightbox, or Darkroom are open so UI overlays run at full 120 Hz even on OEMs that lock active camera streams to 60 Hz.
 

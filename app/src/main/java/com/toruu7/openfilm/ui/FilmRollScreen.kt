@@ -118,12 +118,14 @@ fun FilmRollOverlay(
     onDeletePhotos: suspend (List<Uri>) -> IntentSender?,
     onRefreshRoll: () -> Unit,
     onEditPhoto: (Uri) -> Unit,
-    onClose: () -> Unit
+    onClose: () -> Unit,
+    onApplyEdit: (suspend (List<Uri>, com.toruu7.openfilm.filmpack.DarkroomAdjustments, String) -> Int)? = null
 ) {
     var lightboxOpenUri by remember { mutableStateOf<Uri?>(null) }
     var isSelectionMode by remember { mutableStateOf(false) }
     var selectedUris by remember { mutableStateOf<Set<Uri>>(emptySet()) }
     var confirmDeleteUris by remember { mutableStateOf<List<Uri>?>(null) }
+    var applyingEdit by remember { mutableStateOf(false) }
 
     val context = LocalContext.current
     val haptic = LocalHapticFeedback.current
@@ -604,6 +606,47 @@ fun FilmRollOverlay(
                         ) {
                             MistGlowIcon(tint = OpenFilmColors.PureBlack, size = 17.dp)
                             Text("Edit", style = MaterialTheme.typography.labelLarge, color = OpenFilmColors.PureBlack)
+                        }
+                    }
+
+                    // Paste the edit copied in the Darkroom onto every selected photo (saved as new copies)
+                    val copiedEdit = DarkroomClipboard.adjustments
+                    if (onApplyEdit != null && copiedEdit != null && hasSelection) {
+                        Row(
+                            modifier = Modifier
+                                .height(42.dp)
+                                .clip(CircleShape)
+                                .background(OpenFilmColors.ElevatedCapsule)
+                                .appleClickable(enabled = !applyingEdit, pressedScale = 0.94f) {
+                                    haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                    val targets = selectedUris.toList()
+                                    val tag = DarkroomClipboard.tag
+                                    applyingEdit = true
+                                    scope.launch {
+                                        try {
+                                            onApplyEdit(targets, copiedEdit, tag)
+                                        } finally {
+                                            applyingEdit = false
+                                            isSelectionMode = false
+                                            selectedUris = emptySet()
+                                            onRefreshRoll()
+                                        }
+                                    }
+                                }
+                                .padding(horizontal = 14.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            if (applyingEdit) {
+                                CircularProgressIndicator(
+                                    modifier = Modifier.size(15.dp),
+                                    color = OpenFilmColors.MeterAmber,
+                                    strokeWidth = 2.dp
+                                )
+                            } else {
+                                MistGlowIcon(tint = OpenFilmColors.Ivory, size = 17.dp)
+                            }
+                            Text("Paste Edit", style = MaterialTheme.typography.labelLarge, color = OpenFilmColors.Ivory)
                         }
                     }
 

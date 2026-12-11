@@ -14,7 +14,11 @@ import android.os.HandlerThread
 import android.util.Half
 import android.util.Log
 import android.view.Surface
+import android.content.Context
+import com.toruu7.openfilm.filmpack.CubeLutParser
+import com.toruu7.openfilm.filmpack.LookManifest
 import com.toruu7.openfilm.filmpack.ParsedLut3D
+import java.io.File
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 
@@ -28,7 +32,33 @@ data class LivePreviewLook(
     val contrast: Float = 1f,
     val saturation: Float = 1f,
     val shadowLift: Float = 0f
-)
+) {
+    companion object {
+        /**
+         * Builds the live look for a camera (or for an imported .cube that replaces it). Parses or
+         * reads the cached LUT, so call it off the main thread. Returns null if the LUT is unusable.
+         */
+        fun load(context: Context, look: LookManifest, customLutPath: String?): LivePreviewLook? = runCatching {
+            val custom = customLutPath?.let { File(it) }?.takeIf { it.exists() }
+            if (custom != null) {
+                val lut = custom.inputStream().buffered().use { CubeLutParser.parseStream(it, custom.name) }
+                LivePreviewLook("custom:${custom.absolutePath}:${custom.lastModified()}", lut, lutExpectsSrgb = true)
+            } else {
+                val cacheDir = File(context.cacheDir, "lut_bin_cache").apply { mkdirs() }
+                val cacheKey = if (look.lutAssetPath.endsWith(".lut5", ignoreCase = true)) look.lutAssetPath else look.id
+                val lut = CubeLutParser.parseOrLoadCached(cacheDir, cacheKey) { context.assets.open(look.lutAssetPath) }
+                LivePreviewLook(
+                    key = "look:${look.id}",
+                    lut = lut,
+                    lutExpectsSrgb = false,
+                    contrast = look.contrast,
+                    saturation = look.saturation,
+                    shadowLift = look.shadowLift
+                )
+            }
+        }.onFailure { Log.w("BromideLivePreview", "Could not load live look ${look.id}", it) }.getOrNull()
+    }
+}
 
 /**
  * Puts a GPU pass between the camera and the viewfinder so the preview shows the selected film look.
@@ -133,6 +163,14 @@ class LivePreviewRenderer {
         )
         check(eglContext != EGL14.EGL_NO_CONTEXT) { "eglCreateContext failed" }
         val surface = Surface(output)
+        // Keep the 30/60 fps preview from voting the display down from its 120 Hz UI refresh rate
+        runCatching {
+            if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.S) {
+                surface.setFrameRate(0f, Surface.FRAME_RATE_COMPATIBILITY_DEFAULT, Surface.CHANGE_FRAME_RATE_ONLY_IF_SEAMLESS)
+            } else {
+                surface.setFrameRate(0f, Surface.FRAME_RATE_COMPATIBILITY_DEFAULT)
+            }
+        }
         outputSurface = surface
         windowSurface = EGL14.eglCreateWindowSurface(display, config, surface, intArrayOf(EGL14.EGL_NONE), 0)
         check(windowSurface != EGL14.EGL_NO_SURFACE) { "eglCreateWindowSurface failed" }

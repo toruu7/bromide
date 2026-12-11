@@ -77,6 +77,7 @@ import com.toruu7.openfilm.ui.components.MachinedShutterButton
 import com.toruu7.openfilm.ui.components.MiniatureCameraBody
 import com.toruu7.openfilm.ui.components.MoreDotsIcon
 import com.toruu7.openfilm.ui.components.OpticalWindowIcon
+import com.toruu7.openfilm.ui.components.ManualDialState
 import com.toruu7.openfilm.ui.components.PrecisionInstrumentDial
 import com.toruu7.openfilm.ui.components.SelfTimerIcon
 import com.toruu7.openfilm.ui.components.SunExposureIcon
@@ -126,6 +127,13 @@ fun CameraScreen(
     var showOverflowMenu by remember { mutableStateOf(false) }
     var showDiagnostics by remember { mutableStateOf(false) }
     var stripMode by remember { mutableStateOf(UtilityStripMode.TOOLS) }
+    val liveLook by viewModel.liveLook.collectAsState()
+    val customLuts by viewModel.customLuts.collectAsState()
+    val locationPermissionLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.RequestMultiplePermissions()
+    ) { grants ->
+        viewModel.setLocationTagging(grants.values.any { it })
+    }
 
     val directGalleryPicker = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.PickVisualMedia()
@@ -224,6 +232,7 @@ fun CameraScreen(
                     timerCountdown = ui.timerCountdown,
                     pendingDraft = pendingDraft,
                     shutterFlashPulse = ui.shutterFlashPulse,
+                    liveLook = liveLook,
                     onSurfaceReady = viewModel::onPreviewSurfaceReady,
                     onSurfaceDestroyed = viewModel::onPreviewSurfaceDestroyed,
                     onTapFocus = viewModel::triggerTapToFocus,
@@ -253,7 +262,7 @@ fun CameraScreen(
                             verticalAlignment = Alignment.CenterVertically
                         ) {
                             Text(
-                                text = ui.selectedCamera.displayName,
+                                text = ui.customLutName ?: ui.selectedCamera.displayName,
                                 style = MaterialTheme.typography.labelMedium,
                                 color = OpenFilmColors.Ivory
                             )
@@ -365,6 +374,37 @@ fun CameraScreen(
                                 onClick = {
                                     viewModel.toggleSaveDngOverride()
                                     showOverflowMenu = false
+                                }
+                            )
+                            SettingToggleItem(
+                                label = "Live Film Look",
+                                on = ui.liveLookEnabled,
+                                onClick = { viewModel.toggleLiveLook() }
+                            )
+                            SettingToggleItem(
+                                label = "Full-Resolution Export",
+                                on = ui.fullResExport,
+                                onClick = { viewModel.toggleFullResExport() }
+                            )
+                            SettingToggleItem(
+                                label = "Ultra HDR",
+                                on = ui.ultraHdrEnabled,
+                                onClick = { viewModel.toggleUltraHdr() }
+                            )
+                            SettingToggleItem(
+                                label = "Location Tags",
+                                on = ui.locationTagging,
+                                onClick = {
+                                    when {
+                                        ui.locationTagging -> viewModel.setLocationTagging(false)
+                                        viewModel.hasLocationPermission() -> viewModel.setLocationTagging(true)
+                                        else -> locationPermissionLauncher.launch(
+                                            arrayOf(
+                                                android.Manifest.permission.ACCESS_COARSE_LOCATION,
+                                                android.Manifest.permission.ACCESS_FINE_LOCATION
+                                            )
+                                        )
+                                    }
                                 }
                             )
                             DropdownMenuItem(
@@ -750,13 +790,28 @@ fun CameraScreen(
                             }
 
                             UtilityStripMode.DIAL -> {
+                                val manualRange = engine.manualExposureRange
+                                val manualState = remember(manualRange, engine.manualExposure, ui.activeDialMode) {
+                                    manualRange?.let { range ->
+                                        ManualDialState(
+                                            shutterStopsNs = ManualExposureStops.shutterStopsNs(range),
+                                            isoStops = ManualExposureStops.isoStops(range),
+                                            active = engine.manualExposure,
+                                            metered = viewModel.meteredExposure()
+                                        )
+                                    }
+                                }
                                 PrecisionInstrumentDial(
                                     dialMode = ui.activeDialMode,
                                     evBias = ui.evBias,
                                     wbKelvin = ui.wbKelvin,
                                     onModeChange = viewModel::setDialMode,
                                     onEvChange = viewModel::setEvBias,
-                                    onWbChange = viewModel::setWbKelvin
+                                    onWbChange = viewModel::setWbKelvin,
+                                    manual = manualState,
+                                    onShutterChange = viewModel::setManualShutter,
+                                    onIsoChange = viewModel::setManualIso,
+                                    onManualReset = viewModel::resetManualExposure
                                 )
                             }
                         }
@@ -917,7 +972,8 @@ fun CameraScreen(
                     onDeletePhotos = viewModel::deleteSavedPhotos,
                     onRefreshRoll = viewModel::refreshSavedRoll,
                     onEditPhoto = { uri -> darkroomEditUri = uri },
-                    onClose = { showFilmRoll = false }
+                    onClose = { showFilmRoll = false },
+                    onApplyEdit = viewModel::batchApplyDarkroom
                 )
             }
         }
@@ -936,13 +992,16 @@ fun CameraScreen(
                     sourceUri = editUri,
                     darkroomEngine = viewModel.darkroomEngine,
                     onImportCustomLut = viewModel::importCustomCubeLut,
-                    onSaveBitmap = { bmp, tag -> viewModel.saveDarkroomEditedBitmap(bmp, tag) },
+                    onSaveBitmap = { bmp, tag -> viewModel.saveDarkroomEditedBitmap(bmp, tag, editUri) },
                     onSavedAndClose = {
                         darkroomEditUri = null
                         showFilmRoll = true
                         viewModel.refreshSavedRoll()
                     },
-                    onClose = { darkroomEditUri = null }
+                    onClose = { darkroomEditUri = null },
+                    loadCaptureTimestamp = viewModel::readCaptureTimestamp,
+                    loadExportSource = viewModel::decodeDarkroomExportSource,
+                    exportLongEdge = viewModel.darkroomExportLongEdge()
                 )
             }
         }
@@ -964,7 +1023,12 @@ fun CameraScreen(
                 showCameraShelf = false
                 showAccessoryDock = true
             },
-            onDismiss = { showCameraShelf = false }
+            onDismiss = { showCameraShelf = false },
+            customLuts = customLuts,
+            activeCustomLutPath = ui.customLutPath,
+            onSelectCustomLut = viewModel::selectCustomLut,
+            onDeleteCustomLut = viewModel::deleteCustomLut,
+            onImportCustomLut = viewModel::importLutAsCameraLook
         )
     }
 
@@ -1022,4 +1086,19 @@ private fun MinimalStripIcon(
     ) {
         content()
     }
+}
+
+/** One on/off row in the camera's overflow settings menu. */
+@Composable
+private fun SettingToggleItem(label: String, on: Boolean, onClick: () -> Unit) {
+    DropdownMenuItem(
+        text = {
+            Text(
+                if (on) "$label  ·  On" else "$label  ·  Off",
+                style = MaterialTheme.typography.bodyMedium,
+                color = if (on) OpenFilmColors.MeterAmber else OpenFilmColors.Ivory
+            )
+        },
+        onClick = onClick
+    )
 }

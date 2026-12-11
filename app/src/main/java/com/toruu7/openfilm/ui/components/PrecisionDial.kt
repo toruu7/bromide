@@ -53,7 +53,9 @@ import androidx.compose.ui.semantics.role
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
+import com.toruu7.openfilm.contract.ManualExposure
 import com.toruu7.openfilm.ui.DialMode
+import com.toruu7.openfilm.ui.ManualExposureStops
 import com.toruu7.openfilm.ui.theme.OpenFilmColors
 import com.toruu7.openfilm.ui.theme.OpenFilmMotion
 import com.toruu7.openfilm.ui.theme.appleClickable
@@ -72,11 +74,28 @@ fun PrecisionInstrumentDial(
     onModeChange: (DialMode) -> Unit,
     onEvChange: (Float) -> Unit,
     onWbChange: (Int?) -> Unit,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    manual: ManualDialState? = null,
+    onShutterChange: (Long) -> Unit = {},
+    onIsoChange: (Int) -> Unit = {},
+    onManualReset: () -> Unit = {}
 ) {
     val haptic = LocalHapticFeedback.current
+    // Shutter / ISO tabs only exist on lenses with manual sensor control
+    val mode = if (manual == null && (dialMode == DialMode.SHUTTER || dialMode == DialMode.ISO)) DialMode.EXPOSURE else dialMode
+    val manualStopCount = when (mode) {
+        DialMode.SHUTTER -> manual?.shutterStopsNs?.size ?: 0
+        DialMode.ISO -> manual?.isoStops?.size ?: 0
+        else -> 0
+    }
+    val manualIndex = when (mode) {
+        DialMode.SHUTTER -> manual?.shutterIndex() ?: 0
+        DialMode.ISO -> manual?.isoIndex() ?: 0
+        else -> 0
+    }
     var dragAccumEv by remember(evBias) { mutableFloatStateOf(evBias) }
     var dragAccumWb by remember(wbKelvin) { mutableFloatStateOf((wbKelvin ?: 5500).toFloat()) }
+    var dragAccumIdx by remember(mode, manualIndex) { mutableFloatStateOf(manualIndex.toFloat()) }
     var lastHapticNotch by remember { mutableIntStateOf(0) }
 
     Row(
@@ -97,7 +116,7 @@ fun PrecisionInstrumentDial(
         ) {
             DialModeTab(
                 label = "EV",
-                selected = dialMode == DialMode.EXPOSURE,
+                selected = mode == DialMode.EXPOSURE,
                 hasNonDefault = abs(evBias) > 0.05f,
                 onClick = {
                     haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
@@ -106,13 +125,33 @@ fun PrecisionInstrumentDial(
             )
             DialModeTab(
                 label = "WB",
-                selected = dialMode == DialMode.TEMPERATURE,
+                selected = mode == DialMode.TEMPERATURE,
                 hasNonDefault = wbKelvin != null,
                 onClick = {
                     haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                     onModeChange(DialMode.TEMPERATURE)
                 }
             )
+            if (manual != null) {
+                DialModeTab(
+                    label = "S",
+                    selected = mode == DialMode.SHUTTER,
+                    hasNonDefault = manual.active != null,
+                    onClick = {
+                        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                        onModeChange(DialMode.SHUTTER)
+                    }
+                )
+                DialModeTab(
+                    label = "ISO",
+                    selected = mode == DialMode.ISO,
+                    hasNonDefault = manual.active != null,
+                    onClick = {
+                        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                        onModeChange(DialMode.ISO)
+                    }
+                )
+            }
         }
 
         // Precision Knurled Tick Ruler inside continuous rounded capsule
@@ -122,21 +161,33 @@ fun PrecisionInstrumentDial(
                 .height(38.dp)
                 .clip(CircleShape)
                 .background(OpenFilmColors.DeckSurface)
-                .pointerInput(dialMode) {
+                .pointerInput(mode, manualIndex, manualStopCount) {
                     detectHorizontalDragGestures(
                         onDragStart = {
                             dragAccumEv = evBias
                             dragAccumWb = (wbKelvin ?: 5500).toFloat()
-                            lastHapticNotch = if (dialMode == DialMode.EXPOSURE) {
-                                (evBias * 5f).roundToInt()
-                            } else {
-                                ((wbKelvin ?: 5500) / 250)
+                            dragAccumIdx = manualIndex.toFloat()
+                            lastHapticNotch = when (mode) {
+                                DialMode.EXPOSURE -> (evBias * 5f).roundToInt()
+                                DialMode.TEMPERATURE -> ((wbKelvin ?: 5500) / 250)
+                                else -> manualIndex
                             }
                         },
                         onHorizontalDrag = { change, dragAmount ->
                             change.consume()
                             val pxPerUnit = size.width.coerceAtLeast(120).toFloat()
-                            if (dialMode == DialMode.EXPOSURE) {
+                            if ((mode == DialMode.SHUTTER || mode == DialMode.ISO) && manual != null && manualStopCount > 0) {
+                                // Drag right = brighter, like the EV dial: longer shutter / higher ISO
+                                dragAccumIdx = (dragAccumIdx + (dragAmount / pxPerUnit) * 14f)
+                                    .coerceIn(0f, (manualStopCount - 1).toFloat())
+                                val idx = dragAccumIdx.roundToInt()
+                                if (idx != lastHapticNotch) {
+                                    lastHapticNotch = idx
+                                    haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                    if (mode == DialMode.SHUTTER) onShutterChange(manual.shutterStopsNs[idx])
+                                    else onIsoChange(manual.isoStops[idx])
+                                }
+                            } else if (mode == DialMode.EXPOSURE) {
                                 dragAccumEv = (dragAccumEv + (dragAmount / pxPerUnit) * 3.4f).coerceIn(-2.0f, 2.0f)
                                 val snapped = (dragAccumEv * 10f).roundToInt() / 10f
                                 val notch = (snapped * 5f).roundToInt()
@@ -164,10 +215,13 @@ fun PrecisionInstrumentDial(
                 val w = size.width
                 val h = size.height
                 val cx = w * 0.5f
-                val normalizedOffset = if (dialMode == DialMode.EXPOSURE) {
-                    evBias / 2.0f
-                } else {
-                    ((wbKelvin ?: 5500) - 5500f) / 2600f
+                val normalizedOffset = when (mode) {
+                    DialMode.EXPOSURE -> evBias / 2.0f
+                    DialMode.TEMPERATURE -> ((wbKelvin ?: 5500) - 5500f) / 2600f
+                    else -> {
+                        val half = ((manualStopCount - 1) / 2f).coerceAtLeast(1f)
+                        (manualIndex - half) / half
+                    }
                 }
 
                 val tickSpacing = w / 22f
@@ -215,12 +269,18 @@ fun PrecisionInstrumentDial(
         }
 
         // Tabular Live Value Pill: tap to reset to 0.0 / AUTO
-        val readout = if (dialMode == DialMode.EXPOSURE) {
-            if (abs(evBias) < 0.05f) "0.0" else "${if (evBias > 0) "+" else ""}${"%.1f".format(evBias)}"
-        } else {
-            wbKelvin?.let { "${it}K" } ?: "AUTO"
+        val readout = when (mode) {
+            DialMode.EXPOSURE ->
+                if (abs(evBias) < 0.05f) "0.0" else "${if (evBias > 0) "+" else ""}${"%.1f".format(evBias)}"
+            DialMode.TEMPERATURE -> wbKelvin?.let { "${it}K" } ?: "AUTO"
+            DialMode.SHUTTER -> manual?.active?.let { ManualExposureStops.formatShutter(it.exposureTimeNs) } ?: "AUTO"
+            DialMode.ISO -> manual?.active?.iso?.toString() ?: "AUTO"
         }
-        val isModified = if (dialMode == DialMode.EXPOSURE) abs(evBias) > 0.05f else wbKelvin != null
+        val isModified = when (mode) {
+            DialMode.EXPOSURE -> abs(evBias) > 0.05f
+            DialMode.TEMPERATURE -> wbKelvin != null
+            else -> manual?.active != null
+        }
         val pillBg by animateColorAsState(
             targetValue = if (isModified) OpenFilmColors.MeterAmber.copy(alpha = 0.18f) else OpenFilmColors.RecessedWell,
             label = "evReadoutBg"
@@ -238,7 +298,11 @@ fun PrecisionInstrumentDial(
                 .background(pillBg)
                 .appleClickable(pressedScale = 0.92f) {
                     haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                    if (dialMode == DialMode.EXPOSURE) onEvChange(0f) else onWbChange(null)
+                    when (mode) {
+                        DialMode.EXPOSURE -> onEvChange(0f)
+                        DialMode.TEMPERATURE -> onWbChange(null)
+                        else -> onManualReset()
+                    }
                 },
             contentAlignment = Alignment.Center
         ) {
@@ -251,6 +315,22 @@ fun PrecisionInstrumentDial(
             )
         }
     }
+}
+
+/** Shutter / ISO scales and values for the dial's manual exposure tabs. */
+data class ManualDialState(
+    val shutterStopsNs: List<Long>,
+    val isoStops: List<Int>,
+    /** The manual exposure in force, or null while auto-exposure runs. */
+    val active: ManualExposure?,
+    /** What auto-exposure is using right now; positions the scales while in auto. */
+    val metered: ManualExposure?
+) {
+    private val reference: ManualExposure? get() = active ?: metered
+    fun shutterIndex(): Int = reference?.let { ManualExposureStops.nearestIndex(shutterStopsNs, it.exposureTimeNs.toDouble()) }
+        ?: (shutterStopsNs.size / 2)
+    fun isoIndex(): Int = reference?.let { ManualExposureStops.nearestIndex(isoStops, it.iso.toDouble()) }
+        ?: (isoStops.size / 2)
 }
 
 @Composable

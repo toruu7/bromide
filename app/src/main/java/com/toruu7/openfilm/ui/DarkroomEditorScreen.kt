@@ -45,6 +45,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -81,6 +82,7 @@ import com.toruu7.openfilm.ui.components.CompareSplitIcon
 import com.toruu7.openfilm.ui.components.DustTextureIcon
 import com.toruu7.openfilm.ui.components.FrameBorderIcon
 import com.toruu7.openfilm.ui.components.GrainGridIcon
+import com.toruu7.openfilm.ui.components.HistoryArrowIcon
 import com.toruu7.openfilm.ui.components.HalationRingIcon
 import com.toruu7.openfilm.ui.components.LayersStackIcon
 import com.toruu7.openfilm.ui.components.LensAttachmentIcon
@@ -139,6 +141,27 @@ private enum class ColorSubParam(val label: String) {
     TINT("Tint")
 }
 
+/** In-memory edit clipboard shared by the Darkroom and the Film Roll batch action. */
+object DarkroomClipboard {
+    var adjustments by mutableStateOf<DarkroomAdjustments?>(null)
+        private set
+    var tag by mutableStateOf("Edit")
+        private set
+
+    fun copy(adj: DarkroomAdjustments, filterTag: String) {
+        adjustments = adj
+        tag = filterTag
+    }
+}
+
+internal fun darkroomTagFor(adj: DarkroomAdjustments): String =
+    adj.customLutName
+        ?: BuiltInCameraCatalog.cameras.firstOrNull { it.lookManifestId == adj.filterId }?.shortBadge
+        ?: if (adj.mistMode != MistMode.NONE) adj.mistMode.shortBadge else "Edit"
+
+private const val HISTORY_DEBOUNCE_MS = 450L
+private const val HISTORY_LIMIT = 60
+
 /**
  * Full-screen Liit-inspired GPU Darkroom Studio (exact Reference Image 4 layout!):
  * - Massive edge-to-edge live GLES 3.2 photo canvas (~74% of viewport)
@@ -153,7 +176,10 @@ fun DarkroomEditorOverlay(
     onImportCustomLut: suspend (Uri) -> Pair<String, String>?,
     onSaveBitmap: suspend (Bitmap, String) -> Uri?,
     onSavedAndClose: () -> Unit,
-    onClose: () -> Unit
+    onClose: () -> Unit,
+    loadCaptureTimestamp: suspend (Uri) -> Long? = { null },
+    loadExportSource: suspend (Uri) -> Bitmap? = { null },
+    exportLongEdge: Int = com.toruu7.openfilm.engine.GlesFilmRenderer.MAX_OUTPUT_LONG_EDGE
 ) {
     val context = LocalContext.current
     val haptic = LocalHapticFeedback.current
@@ -174,6 +200,45 @@ fun DarkroomEditorOverlay(
     var showLayersDrawer by remember { mutableStateOf(false) }
     var isSaving by remember { mutableStateOf(false) }
     var statusMessage by remember { mutableStateOf<String?>(null) }
+    var captureTimestampMs by remember(sourceUri) { mutableStateOf<Long?>(null) }
+
+    // Undo / redo: settled states are committed after a short pause so one slider drag is one step
+    val undoStack = remember(sourceUri) { mutableStateListOf<DarkroomAdjustments>() }
+    val redoStack = remember(sourceUri) { mutableStateListOf<DarkroomAdjustments>() }
+    var committed by remember(sourceUri) { mutableStateOf(DarkroomAdjustments.NEUTRAL) }
+
+    fun flushPending() {
+        if (adjustments != committed) {
+            undoStack.add(committed)
+            if (undoStack.size > HISTORY_LIMIT) undoStack.removeAt(0)
+            redoStack.clear()
+            committed = adjustments
+        }
+    }
+
+    fun undo() {
+        flushPending()
+        val prev = undoStack.removeLastOrNull() ?: return
+        redoStack.add(committed)
+        committed = prev
+        adjustments = prev
+    }
+
+    fun redo() {
+        flushPending()
+        val next = redoStack.removeLastOrNull() ?: return
+        undoStack.add(committed)
+        committed = next
+        adjustments = next
+    }
+
+    LaunchedEffect(sourceUri) {
+        snapshotFlow { adjustments }.collectLatest { adj ->
+            if (adj == committed) return@collectLatest
+            kotlinx.coroutines.delay(HISTORY_DEBOUNCE_MS)
+            flushPending()
+        }
+    }
 
     val lutPicker = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.OpenDocument()
@@ -212,27 +277,45 @@ fun DarkroomEditorOverlay(
     LaunchedEffect(sourceUri) {
         sourcePreview = loadDownsampledBitmap(context, sourceUri, maxDim = 960)
     }
+    LaunchedEffect(sourceUri) {
+        captureTimestampMs = runCatching { loadCaptureTimestamp(sourceUri) }.getOrNull()
+    }
+
+    // Rendered previews, newest last. The newest is on screen and the one before may still be in
+    // the RenderThread's display list, so only a bitmap at least two frames old is overwritten.
+    val previewPool = remember(sourceUri) { ArrayDeque<Bitmap>() }
 
     // Release preview references cleanly when exiting Darkroom
     DisposableEffect(sourceUri) {
         onDispose {
             renderedPreview = null
             sourcePreview = null
+            previewPool.clear()
         }
     }
 
     // Conflated real-time GLES 3.2 preview loop (skips superseded scrub frames automatically)
-    LaunchedEffect(sourcePreview) {
+    LaunchedEffect(sourcePreview, captureTimestampMs) {
         val src = sourcePreview ?: return@LaunchedEffect
         snapshotFlow { adjustments }.collectLatest { adj ->
             if (!adj.isModified()) {
                 renderedPreview = src
             } else {
+                val reuse = if (previewPool.size >= 3) previewPool.removeFirst() else null
                 val out = runCatching {
-                    darkroomEngine.renderPreview(src, adj, badgeLabel = "BROMIDE")
+                    darkroomEngine.renderPreview(
+                        src, adj,
+                        badgeLabel = "BROMIDE",
+                        captureTimestampMs = captureTimestampMs,
+                        reuseBitmap = reuse
+                    )
                 }.getOrNull()
                 if (out != null) {
+                    previewPool.remove(out.bitmap)
+                    previewPool.addLast(out.bitmap)
                     renderedPreview = out.bitmap
+                } else if (reuse != null) {
+                    previewPool.addFirst(reuse)
                 }
             }
         }
@@ -252,33 +335,38 @@ fun DarkroomEditorOverlay(
         if (isSaving || sourcePreview == null) return
         haptic.performHapticFeedback(HapticFeedbackType.LongPress)
         isSaving = true
+        val adj = adjustments
         scope.launch {
-            val fullSrc = loadDownsampledBitmap(context, sourceUri, maxDim = 3600) ?: sourcePreview
-            if (fullSrc != null) {
-                val out = runCatching {
-                    darkroomEngine.render(fullSrc, adjustments, badgeLabel = "BROMIDE")
-                }.getOrNull()
-                val tag = adjustments.customLutName
-                    ?: BuiltInCameraCatalog.cameras.firstOrNull { it.lookManifestId == adjustments.filterId }?.shortBadge
-                    ?: if (adjustments.mistMode != MistMode.NONE) adjustments.mistMode.shortBadge else "Edit"
-                if (out != null) {
-                    val saved = onSaveBitmap(out.bitmap, tag)
-                    out.bitmap.recycle()
-                    if (fullSrc !== sourcePreview) fullSrc.recycle()
-                    isSaving = false
-                    if (saved != null) {
-                        onSavedAndClose()
-                    } else {
-                        statusMessage = "Failed to save edited photo"
+            var saved: Uri? = null
+            try {
+                val exportSrc = runCatching { loadExportSource(sourceUri) }.getOrNull()
+                val fullSrc = exportSrc ?: sourcePreview ?: return@launch
+                try {
+                    val out = runCatching {
+                        darkroomEngine.render(
+                            fullSrc, adj,
+                            badgeLabel = "BROMIDE",
+                            captureTimestampMs = captureTimestampMs,
+                            maxOutputLongEdge = exportLongEdge
+                        )
+                    }.getOrNull()
+                    if (out == null) {
+                        statusMessage = "GPU render failed"
+                        return@launch
                     }
-                } else {
-                    if (fullSrc !== sourcePreview) fullSrc.recycle()
-                    isSaving = false
-                    statusMessage = "GPU render failed"
+                    try {
+                        saved = runCatching { onSaveBitmap(out.bitmap, darkroomTagFor(adj)) }.getOrNull()
+                    } finally {
+                        out.bitmap.recycle()
+                    }
+                } finally {
+                    if (exportSrc != null) exportSrc.recycle()
                 }
-            } else {
+                if (saved == null) statusMessage = "Failed to save edited photo"
+            } finally {
                 isSaving = false
             }
+            if (saved != null) onSavedAndClose()
         }
     }
 
@@ -395,11 +483,44 @@ fun DarkroomEditorOverlay(
                 horizontalArrangement = Arrangement.spacedBy(8.dp)
             ) {
                 androidx.compose.animation.AnimatedVisibility(
-                    visible = showLayersDrawer && layerCount > 0,
+                    visible = showLayersDrawer,
                     enter = fadeIn(tween(130)),
                     exit = fadeOut(tween(110))
                 ) {
-                    Box(
+                  Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    if (layerCount > 0) {
+                        Box(
+                            modifier = Modifier
+                                .clip(CircleShape)
+                                .background(OpenFilmColors.GlassBackdrop)
+                                .appleClickable(pressedScale = 0.92f) {
+                                    haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                    DarkroomClipboard.copy(adjustments, darkroomTagFor(adjustments))
+                                    showLayersDrawer = false
+                                    statusMessage = "Edit copied"
+                                }
+                                .padding(horizontal = 12.dp, vertical = 7.dp)
+                        ) {
+                            Text("Copy", style = MaterialTheme.typography.labelSmall, color = OpenFilmColors.Ivory)
+                        }
+                    }
+                    DarkroomClipboard.adjustments?.let { copied ->
+                        Box(
+                            modifier = Modifier
+                                .clip(CircleShape)
+                                .background(OpenFilmColors.GlassBackdrop)
+                                .appleClickable(pressedScale = 0.92f) {
+                                    haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                    adjustments = copied
+                                    showLayersDrawer = false
+                                    statusMessage = "Edit pasted"
+                                }
+                                .padding(horizontal = 12.dp, vertical = 7.dp)
+                        ) {
+                            Text("Paste", style = MaterialTheme.typography.labelSmall, color = OpenFilmColors.Ivory)
+                        }
+                    }
+                    if (layerCount > 0) Box(
                         modifier = Modifier
                             .clip(CircleShape)
                             .background(OpenFilmColors.GlassBackdrop)
@@ -413,6 +534,7 @@ fun DarkroomEditorOverlay(
                     ) {
                         Text("Reset All", style = MaterialTheme.typography.labelSmall, color = OpenFilmColors.Ivory)
                     }
+                  }
                 }
 
                 Box(
@@ -422,7 +544,7 @@ fun DarkroomEditorOverlay(
                         .background(if (showLayersDrawer) OpenFilmColors.GlassBackdrop else Color(0x66000000))
                         .appleClickable(pressedScale = 0.90f) {
                             haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                            if (layerCount > 0) showLayersDrawer = !showLayersDrawer
+                            if (layerCount > 0 || DarkroomClipboard.adjustments != null) showLayersDrawer = !showLayersDrawer
                         },
                     contentAlignment = Alignment.Center
                 ) {
@@ -898,11 +1020,56 @@ fun DarkroomEditorOverlay(
                     CloseXIcon(tint = OpenFilmColors.Ivory, size = 20.dp)
                 }
 
-                Text(
-                    text = activeTool?.label ?: "Adjust",
-                    style = MaterialTheme.typography.titleMedium,
-                    color = OpenFilmColors.Ivory
-                )
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(14.dp)
+                ) {
+                    val historyVisible = activeTool == null
+                    val canUndo = historyVisible && !isSaving && (undoStack.isNotEmpty() || adjustments != committed)
+                    val canRedo = historyVisible && !isSaving && redoStack.isNotEmpty() && adjustments == committed
+                    if (historyVisible) {
+                        Box(
+                            modifier = Modifier
+                                .size(36.dp)
+                                .clip(CircleShape)
+                                .semantics { contentDescription = "Undo"; role = Role.Button }
+                                .appleClickable(enabled = canUndo, pressedScale = 0.88f) {
+                                    haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                    undo()
+                                },
+                            contentAlignment = Alignment.Center
+                        ) {
+                            HistoryArrowIcon(
+                                tint = if (canUndo) OpenFilmColors.Ivory else OpenFilmColors.Ivory.copy(alpha = 0.3f),
+                                size = 20.dp
+                            )
+                        }
+                    }
+                    Text(
+                        text = activeTool?.label ?: "Adjust",
+                        style = MaterialTheme.typography.titleMedium,
+                        color = OpenFilmColors.Ivory
+                    )
+                    if (historyVisible) {
+                        Box(
+                            modifier = Modifier
+                                .size(36.dp)
+                                .clip(CircleShape)
+                                .semantics { contentDescription = "Redo"; role = Role.Button }
+                                .appleClickable(enabled = canRedo, pressedScale = 0.88f) {
+                                    haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                    redo()
+                                },
+                            contentAlignment = Alignment.Center
+                        ) {
+                            HistoryArrowIcon(
+                                tint = if (canRedo) OpenFilmColors.Ivory else OpenFilmColors.Ivory.copy(alpha = 0.3f),
+                                size = 20.dp,
+                                redo = true
+                            )
+                        }
+                    }
+                }
 
                 Box(
                     modifier = Modifier

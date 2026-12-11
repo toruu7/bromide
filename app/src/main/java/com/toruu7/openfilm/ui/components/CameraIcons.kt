@@ -575,3 +575,27 @@ fun LutCubeIcon(tint: Color, size: Dp = 18.dp) {
         drawLine(tint, Offset(w * 0.50f, h * 0.50f), Offset(w * 0.16f, h * 0.30f), sw, StrokeCap.Round)
     }
 }
+
+/** Curved history arrow; [redo] mirrors it horizontally. */
+@Composable
+fun HistoryArrowIcon(tint: Color, size: Dp = 20.dp, redo: Boolean = false) {
+    Canvas(modifier = Modifier.size(size)) {
+        val w = this.size.width
+        val h = this.size.height
+        val sw = w * 0.09f
+        fun x(v: Float) = if (redo) w - v * w else v * w
+        val arc = Path().apply {
+            moveTo(x(0.26f), h * 0.42f)
+            lineTo(x(0.62f), h * 0.42f)
+            cubicTo(x(0.86f), h * 0.42f, x(0.86f), h * 0.78f, x(0.62f), h * 0.78f)
+            lineTo(x(0.40f), h * 0.78f)
+        }
+        drawPath(arc, tint, style = Stroke(sw, cap = StrokeCap.Round, join = StrokeJoin.Round))
+        val head = Path().apply {
+            moveTo(x(0.40f), h * 0.26f)
+            lineTo(x(0.24f), h * 0.42f)
+            lineTo(x(0.40f), h * 0.58f)
+        }
+        drawPath(head, tint, style = Stroke(sw, cap = StrokeCap.Round, join = StrokeJoin.Round))
+    }
+}

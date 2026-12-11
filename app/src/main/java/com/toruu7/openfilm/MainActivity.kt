@@ -132,6 +132,12 @@ class MainActivity : ComponentActivity(), SensorEventListener {
         }
     }
 
+    override fun onStart() {
+        super.onStart()
+        // Jobs recovered while the app was in the background start developing again once we are visible
+        (application as OpenFilmApp).renderQueue.ensureServiceForPendingJobs()
+    }
+
     override fun onResume() {
         super.onResume()
         applyHighRefreshRate()
@@ -243,6 +249,9 @@ class MainActivity : ComponentActivity(), SensorEventListener {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
                 add(Manifest.permission.POST_NOTIFICATIONS)
                 add(Manifest.permission.READ_MEDIA_IMAGES)
+            } else {
+                // Android 11/12: needed to list Bromide photos saved before a reinstall
+                add(Manifest.permission.READ_EXTERNAL_STORAGE)
             }
         }.toTypedArray()
         permissionLauncher.launch(perms)

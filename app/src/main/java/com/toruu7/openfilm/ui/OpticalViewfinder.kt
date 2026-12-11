@@ -31,7 +31,11 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.remember
+import com.toruu7.openfilm.engine.LivePreviewLook
+import com.toruu7.openfilm.engine.LivePreviewRenderer
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -94,6 +98,7 @@ fun OpticalViewfinder(
     timerCountdown: Int,
     pendingDraft: PendingTwoShotDraft?,
     shutterFlashPulse: Boolean,
+    liveLook: LivePreviewLook? = null,
     onSurfaceReady: (SurfaceTexture, Surface) -> Unit,
     onSurfaceDestroyed: () -> Unit,
     onTapFocus: (Float, Float) -> Unit,
@@ -102,6 +107,13 @@ fun OpticalViewfinder(
 ) {
     var focusPoint by remember { mutableStateOf<Offset?>(null) }
     var focusTriggerId by remember { mutableIntStateOf(0) }
+    // GL pass between camera and TextureView that draws the film look (or a plain copy when null)
+    val liveRendererHolder = remember { java.util.concurrent.atomic.AtomicReference<LivePreviewRenderer?>(null) }
+    val latestLiveLook by rememberUpdatedState(liveLook)
+    SideEffect { liveRendererHolder.get()?.setLook(liveLook) }
+    DisposableEffect(Unit) {
+        onDispose { liveRendererHolder.getAndSet(null)?.release() }
+    }
 
     // Smooth optical frozen-frame crossfade state for physical lens switches (0.6x / 1x / 3x / Front)
     var textureViewRef by remember { mutableStateOf<TextureView?>(null) }
@@ -307,6 +319,31 @@ fun OpticalViewfinder(
                             st.setDefaultBufferSize(latestBufW, latestBufH)
                             applyCenterCropTransform(this@apply, w, h, latestBufW, latestBufH)
                             post { applyCenterCropTransform(this@apply, width, height, latestBufW, latestBufH) }
+
+                            // Camera -> GL look pass -> this TextureView. If GL cannot start, the camera
+                            // draws into the TextureView directly, exactly as before.
+                            val renderer = LivePreviewRenderer()
+                            renderer.setLook(latestLiveLook)
+                            liveRendererHolder.getAndSet(renderer)?.release()
+                            renderer.start(
+                                output = st,
+                                onInputReady = { inputTexture, inputSurface ->
+                                    post {
+                                        if (liveRendererHolder.get() === renderer) onSurfaceReady(inputTexture, inputSurface)
+                                    }
+                                },
+                                onError = {
+                                    post {
+                                        if (liveRendererHolder.compareAndSet(renderer, null)) {
+                                            renderer.release()
+                                            connectDirect(st)
+                                        }
+                                    }
+                                }
+                            )
+                        }
+
+                        private fun connectDirect(st: SurfaceTexture) {
                             val surf = Surface(st)
                             // Prevent 30/60fps camera preview stream from down-voting the 120Hz UI display
                             runCatching {
@@ -332,6 +369,7 @@ fun OpticalViewfinder(
                             onSurfaceDestroyed()
                             activeSurface?.release()
                             activeSurface = null
+                            liveRendererHolder.getAndSet(null)?.release()
                             return true
                         }
 
