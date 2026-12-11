@@ -629,7 +629,6 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
         return saved
     }
 
-    /** Decodes an upright, software bitmap (never the shared thumbnail cache) for GPU export. */
     fun darkroomExportLongEdge(): Int =
         if (_uiState.value.fullResExport) GlesFilmRenderer.FULL_RESOLUTION else GlesFilmRenderer.MAX_OUTPUT_LONG_EDGE
 
@@ -637,6 +636,7 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
     suspend fun decodeDarkroomExportSource(uri: Uri): Bitmap? =
         decodeForExport(uri, if (_uiState.value.fullResExport) FULL_RES_DECODE_LIMIT else GlesFilmRenderer.MAX_OUTPUT_LONG_EDGE)
 
+    /** Decodes an upright, software bitmap (never the shared thumbnail cache) for GPU export. */
     private suspend fun decodeForExport(uri: Uri, maxDim: Int): Bitmap? = withContext(Dispatchers.IO) {
         runCatching {
             val source = android.graphics.ImageDecoder.createSource(app.contentResolver, uri)
